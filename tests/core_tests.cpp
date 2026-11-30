@@ -229,7 +229,7 @@ int wmain() {
     std::filesystem::remove_all(OutputPath(longRoot), cleanupError);
     Check(!cleanupError, "long-path test directory cleanup");
     for (UINT dpi : {96u, 144u, 192u, 288u}) {
-        RECT desired{0, 0, MulDiv(920, dpi, 96), MulDiv(714, dpi, 96) + 70};
+        RECT desired{0, 0, MulDiv(920, dpi, 96), MulDiv(750, dpi, 96) + 70};
         RECT work{0, 0, 1366, 728}; auto fitted = FitWindow(desired, work);
         Check(fitted.right <= work.right && fitted.bottom <= work.bottom, "window fits work area");
         Check(ScrollPosition(100000, desired.bottom, 500) == desired.bottom - 500,
@@ -237,12 +237,188 @@ int wmain() {
     }
     auto root = OutputPath(directory);
     Check(WithinOutputRoot(root, Join(directory, L"folder\\proof.txt")), "nested output belongs to selection");
+    Check(WithinOutputRoot(L"c:\\temp\\CaseCheck", L"C:\\Temp\\casecheck\\proof.txt"),
+          "case-insensitive drive and directory ownership");
     Check(!WithinOutputRoot(root, Join(directory + L"-different", L"proof.txt")), "sibling prefix not owned");
     Check(!WithinOutputRoot(root, L"proof.txt"), "unspecified destination is not owned");
     int reads = dummyStoreReads;
     c->Reset(nullptr, true);
     Check(c->passThrough && dummyStoreReads == reads && c->store.passwords.empty(),
           "native-only stream does not read the password store");
+
+    struct StringSink : ark::SetString {
+        std::wstring value;
+        void WINAPI Set(const wchar_t *text) override { value = text ? text : L""; }
+    };
+    c->Reset(L"synthetic-manual.zip", false);
+    ResetSessionStateForTests();
+    SetEnvironmentVariableW(L"BZAP_NO_UI", nullptr);
+    SetEnvironmentVariableW(L"BZAP_TEST_MANUAL_PASSWORDS", L"wrong-manual;right-manual");
+    SetEnvironmentVariableW(L"BZAP_TEST_PROMPT_UI", nullptr);
+    configure(false);
+    result = execute([&] {
+        start(1, 1);
+        events.CompleteFile(nullptr, ark::UserSkip);
+        start(0);
+        StringSink sink;
+        std::vector<std::wstring> tried;
+        for (int pass = 0; pass < 4; ++pass) {
+            int answer = -1;
+            events.AskPassword(Item(nullptr, 0), pass == 0 ? 0 : 1, answer, &sink);
+            if (answer != 0)
+                return FALSE;
+            tried.push_back(sink.value);
+        }
+        Check(tried == std::vector<std::wstring>{L"dummy-first", L"dummy-second", L"wrong-manual", L"right-manual"},
+              "manual prompt retries after saved passwords fail");
+        WriteOutput(output, "manual ok");
+        events.CompleteFile(nullptr, 0);
+        return TRUE;
+    }, verified);
+    Check(result && c->attempts == 4 && !c->exhausted && !c->canceled && OutputEquals(output, "manual ok"),
+          "manual password extraction succeeds without saving wrong password");
+    DeleteFileW(output.c_str());
+
+    SetEnvironmentVariableW(L"BZAP_TEST_MANUAL_PASSWORDS", L"#SKIP");
+    result = execute([&] {
+        start(1, 1);
+        events.CompleteFile(nullptr, ark::UserSkip);
+        start(0);
+        StringSink sink;
+        std::vector<std::wstring> tried;
+        for (int pass = 0; pass < 3; ++pass) {
+            int answer = -1;
+            events.AskPassword(Item(nullptr, 0), pass == 0 ? 0 : 1, answer, &sink);
+            Check(answer == 0, "session manual password reused before prompt");
+            tried.push_back(sink.value);
+        }
+        Check(tried == std::vector<std::wstring>{L"dummy-first", L"dummy-second", L"right-manual"},
+              "only confirmed manual password is reused in session");
+        WriteOutput(output, "reused ok");
+        events.CompleteFile(nullptr, 0);
+        return TRUE;
+    }, verified);
+    Check(result && OutputEquals(output, "reused ok"), "session manual password succeeds without reprompt");
+    DeleteFileW(output.c_str());
+
+    ResetSessionStateForTests();
+    SetEnvironmentVariableW(L"BZAP_TEST_MANUAL_PASSWORDS", L"manual-fix");
+    int verifyAttempt = 0;
+    duringVerify = [&] {
+        ++verifyAttempt;
+        start(0);
+        StringSink sink;
+        int answer = -1;
+        events.AskPassword(Item(nullptr, 0), 0, answer, &sink);
+        Check(answer == 0 && sink.value == L"manual-fix", "last-saved collision prompts for manual password");
+        events.CompleteFile(nullptr, 0);
+    };
+    result = execute([&] {
+        start(1, 1);
+        events.CompleteFile(nullptr, ark::UserSkip);
+        start(0);
+        StringSink sink;
+        for (int pass = 0; pass < 2; ++pass) {
+            int answer = -1;
+            events.AskPassword(Item(nullptr, 0), pass == 0 ? 0 : 1, answer, &sink);
+            Check(answer == 0, "saved candidates tried before collision");
+        }
+        WriteOutput(output, "partial collision");
+        int stop = 0;
+        events.OnError(ark::CrcError, Item(nullptr, 0), 0, stop);
+        events.CompleteFile(nullptr, ark::CrcError);
+        return FALSE;
+    }, verified, true, false, [&](const std::vector<int> &indices) {
+        Check(indices == std::vector<int>{0} && !start(0), "resumes collision item after manual fix");
+        StringSink sink;
+        int answer = -1;
+        events.AskPassword(Item(nullptr, 0), 0, answer, &sink);
+        Check(answer == 0 && sink.value == L"manual-fix", "confirmed manual password writes resumed output");
+        WriteOutput(output, "manual fixed");
+        events.CompleteFile(nullptr, 0);
+        return TRUE;
+    });
+    duringVerify = {};
+    Check(result && verifyAttempt == 1 && OutputEquals(output, "manual fixed"),
+          "last saved password collision recovers via manual prompt");
+    DeleteFileW(output.c_str());
+
+    ResetSessionStateForTests();
+    SetEnvironmentVariableW(L"BZAP_TEST_MANUAL_PASSWORDS", L"#SKIP;#SKIP_ALL;unused-after-skip-all");
+    result = execute([&] {
+        start(1, 1);
+        events.CompleteFile(nullptr, ark::UserSkip);
+        start(0);
+        StringSink sink;
+        for (int pass = 0; pass < 3; ++pass) {
+            int answer = -1;
+            events.AskPassword(Item(nullptr, 0), pass == 0 ? 0 : 1, answer, &sink);
+            if (pass < 2)
+                Check(answer == 0, "saved candidate provided before skip");
+            else
+                Check(answer == 1, "skip ends password prompt");
+        }
+        return FALSE;
+    }, verified);
+    Check(!result && c->promptCanceled && c->canceled && !c->exhausted && ErrorHook(&object) == ark::Canceled,
+          "skip cancels current archive without marking exhausted");
+
+    result = execute([&] {
+        start(1, 1);
+        events.CompleteFile(nullptr, ark::UserSkip);
+        start(0);
+        StringSink sink;
+        for (int pass = 0; pass < 3; ++pass) {
+            int answer = -1;
+            events.AskPassword(Item(nullptr, 0), pass == 0 ? 0 : 1, answer, &sink);
+            if (pass == 2)
+                Check(answer == 1, "skip-all stops current prompt");
+        }
+        return FALSE;
+    }, verified);
+    Check(!result && c->exhausted && skipRemainingPrompts.load(), "skip-all suppresses subsequent prompts");
+
+    result = execute([&] {
+        start(1, 1);
+        events.CompleteFile(nullptr, ark::UserSkip);
+        start(0);
+        StringSink sink;
+        for (int pass = 0; pass < 3; ++pass) {
+            int answer = -1;
+            events.AskPassword(Item(nullptr, 0), pass == 0 ? 0 : 1, answer, &sink);
+            if (pass == 2)
+                Check(answer == 1, "subsequent archive skips prompt after skip-all");
+        }
+        return FALSE;
+    }, verified);
+    Check(!result && c->exhausted && !c->promptCanceled, "skip-all keeps exhausted state on next archive");
+
+    ResetSessionStateForTests();
+    SetEnvironmentVariableW(L"BZAP_TEST_MANUAL_PASSWORDS", nullptr);
+    SetEnvironmentVariableW(L"BZAP_NO_UI", L"1");
+    size_t historyBefore = 0;
+    {
+        std::vector<unsigned char> hb;
+        if (ReadFileBytes(Join(directory, L"history.jsonl"), hb))
+            historyBefore = std::count(hb.begin(), hb.end(), '\n');
+    }
+    c->Reset(L"corrupt-plain.zip", false);
+    c->store.Clear();
+    c->store.status = StoreStatus::Empty;
+    c->BuildCandidates();
+    int stopFlag = 0;
+    events.OnError(ark::CrcError, Item(nullptr, 0), 0, stopFlag);
+    events.CompleteFile(nullptr, ark::CrcError);
+    c->Record(false, false);
+    {
+        std::vector<unsigned char> hb;
+        size_t historyAfter = 0;
+        if (ReadFileBytes(Join(directory, L"history.jsonl"), hb))
+            historyAfter = std::count(hb.begin(), hb.end(), '\n');
+        Check(historyAfter == historyBefore, "non-password data error with zero attempts is not reported");
+    }
+
+    ResetSessionStateForTests();
     contexts.clear();
     for (auto name : {L"proof.txt", L"settings.ini", L"history.jsonl", L"解压记录.txt"})
         DeleteFileW(Join(directory, name).c_str());

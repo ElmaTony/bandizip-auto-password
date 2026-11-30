@@ -293,6 +293,62 @@ def main():
         check('damaged-data-qualified',any(r['outcome']=='password_or_data_error' for r in records))
         check('full-preflight-keeps-invalid-output-unwritten',not (work/'damaged-data/proof.txt').exists())
         settings.write_text('[General]\nFullPreflight=0\n','utf8')
+        # Interactive manual password dialog when all saved passwords miss (without -y).
+        manual_zip = fixtures / 'manual-only.zip'
+        encrypted_zip(manual_zip, 'manual-secret-zip')
+        r = run([source / 'bz.exe', 'c', '-fmt:7z', '-p:manual-secret-7z', fixtures / 'manual-header.7z',
+                 fixtures / 'proof.txt'])
+        check('create-manual-header.7z', r.returncode == 0)
+
+        out = work / 'manual-unattended-y'
+        unattended_env = dict(env)
+        unattended_env.pop('BZAP_NO_UI', None)
+        unattended_env['BZAP_TEST_AUTOCLOSE_MS'] = '200'
+        unattended_env['BZAP_TEST_MANUAL_PASSWORDS'] = 'manual-secret-zip'
+        unattended_env['BZAP_TEST_PROMPT_UI'] = '1'
+        before = len(trace())
+        r = subprocess.run([str(app / 'Bandizip.exe'), 'x', '-y', '-o:' + str(out), str(manual_zip)],
+                           env=unattended_env, cwd=app, capture_output=True, timeout=25)
+        check('manual-prompt-suppressed-by-y',
+              not (out / 'proof.txt').exists() and 'MANUAL_PROMPT_OPEN' not in trace()[before:])
+
+        out = work / 'manual-zip-ui'
+        prompt_env = dict(env)
+        prompt_env.pop('BZAP_NO_UI', None)
+        prompt_env['BZAP_TEST_AUTOCLOSE_MS'] = '200'
+        prompt_env['BZAP_TEST_MANUAL_PASSWORDS'] = 'wrong-manual-pass;manual-secret-zip'
+        prompt_env['BZAP_TEST_PROMPT_UI'] = '1'
+        before_hist = len(history()); before_trace = len(trace())
+        r = subprocess.run([str(app / 'Bandizip.exe'), 'x', '-o:' + str(out), str(manual_zip)],
+                           env=prompt_env, cwd=app, capture_output=True, timeout=25)
+        records = history()[before_hist:]; observed = trace()[before_trace:]
+        check('manual-zip-prompt-extracts',
+              r.returncode < 0x80000000 and (out / 'proof.txt').exists() and
+              (out / 'proof.txt').read_bytes() == CONTENT and
+              'MANUAL_PROMPT_OPEN' in observed and 'TRY_MANUAL' in observed and
+              any(rec['outcome'] == 'success' for rec in records))
+
+        out = work / 'manual-header-7z-ui'
+        prompt_env['BZAP_TEST_MANUAL_PASSWORDS'] = 'manual-secret-7z'
+        before_hist = len(history()); before_trace = len(trace())
+        r = subprocess.run([str(app / 'Bandizip.exe'), 'x', '-o:' + str(out),
+                            str(fixtures / 'manual-header.7z')],
+                           env=prompt_env, cwd=app, capture_output=True, timeout=25)
+        records = history()[before_hist:]; observed = trace()[before_trace:]
+        check('manual-header-7z-prompt-extracts',
+              r.returncode < 0x80000000 and (out / 'proof.txt').exists() and
+              (out / 'proof.txt').read_bytes() == CONTENT and
+              'MANUAL_PROMPT_OPEN' in observed and 'OPEN_SUCCEEDED' in observed)
+
+        out = work / 'manual-skip-ui'
+        prompt_env['BZAP_TEST_MANUAL_PASSWORDS'] = '#SKIP'
+        before_trace = len(trace())
+        r = subprocess.run([str(app / 'Bandizip.exe'), 'x', '-o:' + str(out), str(fixtures / 'unknown.zip')],
+                           env=prompt_env, cwd=app, capture_output=True, timeout=25)
+        observed = trace()[before_trace:]
+        check('manual-prompt-skip-preserves-archive',
+              r.returncode < 0x80000000 and not (out / 'proof.txt').exists() and
+              (fixtures / 'unknown.zip').exists() and 'MANUAL_PROMPT_SKIPPED' in observed)
         from batch_integration import run_batch_tests
         run_batch_tests(app,source,work,data,run,check,history,trace)
         from recycle_integration import run_recycle_tests
@@ -317,7 +373,10 @@ def main():
         check('live-files-unchanged',original_hashes=={n:sha(source/n) for n in original_hashes})
         logged=(data/'history.jsonl').read_text('utf8')
         allowed={'time','pid','archive','outcome','error','attempts','saved_password_count','completed_files','opening','source_volumes','recycled_volumes'}
-        check('no-passwords-in-history',not any(p in logged for p in PASSWORDS if p!='password') and all(set(r)<=allowed for r in history()))
+        check('no-passwords-in-history',
+              not any(p in logged for p in [*PASSWORDS, 'manual-secret-zip', 'manual-secret-7z', 'wrong-manual-pass']
+                      if p != 'password') and
+              all(set(r) <= allowed for r in history()))
     finally:
         for p in children:
             if p.poll() is None:p.terminate();p.wait(5)

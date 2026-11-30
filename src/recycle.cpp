@@ -15,12 +15,22 @@ template <class T> T LittleEndian(const unsigned char *bytes) {
 uint64_t SourceSize(const SourceFile &file) {
     return ((uint64_t)file.identity.nFileSizeHigh << 32) | file.identity.nFileSizeLow;
 }
+std::wstring ExtendedSourcePath(const std::wstring &path) {
+    if (path.empty())
+        return {};
+    if (path.compare(0, 4, L"\\\\?\\") == 0)
+        return path;
+    if (path.compare(0, 2, L"\\\\") == 0)
+        return L"\\\\?\\UNC\\" + path.substr(2);
+    return L"\\\\?\\" + path;
+}
 bool ReadSpan(const SourceFile &file, uint64_t offset, void *bytes, DWORD length) {
     if (offset > INT64_MAX)
         return false;
     HANDLE handle =
-        CreateFileW(file.path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                    nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        CreateFileW(ExtendedSourcePath(file.path).c_str(), GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                    FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (handle == INVALID_HANDLE_VALUE)
         return false;
     LARGE_INTEGER position;
@@ -131,15 +141,21 @@ bool TrimSplitSources(int style, const std::wstring &root, std::vector<SourceFil
 bool CaptureSource(const std::wstring &path, SourceFile &file) {
     wchar_t full[32768];
     DWORD count = GetFullPathNameW(path.c_str(), 32768, full, nullptr);
-    if (!count || count >= 32768 || full[1] != L':' || full[2] != L'\\')
+    if (!count || count >= 32768)
+        return false;
+    std::wstring normal(full, count);
+    if (normal.size() >= 7 && normal.compare(0, 4, L"\\\\?\\") == 0 && normal[5] == L':' && normal[6] == L'\\')
+        normal.erase(0, 4);
+    if (normal.size() < 3 || normal[1] != L':' || normal[2] != L'\\')
         return false;
     // Network and removable media may not have a usable recycle bin.
     wchar_t volume[32768];
-    if (!GetVolumePathNameW(full, volume, 32768) || GetDriveTypeW(volume) != DRIVE_FIXED)
+    if (!GetVolumePathNameW(normal.c_str(), volume, 32768) || GetDriveTypeW(volume) != DRIVE_FIXED)
         return false;
     HANDLE handle =
-        CreateFileW(full, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                    nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        CreateFileW(ExtendedSourcePath(normal).c_str(), FILE_READ_ATTRIBUTES,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                    FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (handle == INVALID_HANDLE_VALUE)
         return false;
     BY_HANDLE_FILE_INFORMATION info{};
@@ -148,7 +164,7 @@ bool CaptureSource(const std::wstring &path, SourceFile &file) {
     CloseHandle(handle);
     if (!valid)
         return false;
-    file.path = full;
+    file.path = std::move(normal);
     file.identity = info;
     return true;
 }
@@ -167,8 +183,9 @@ bool SameSourceIdentity(const BY_HANDLE_FILE_INFORMATION &a, const BY_HANDLE_FIL
 bool SourcesInUse(const std::vector<SourceFile> &files) {
     for (const auto &file : files) {
         HANDLE handle =
-            CreateFileW(file.path.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            CreateFileW(ExtendedSourcePath(file.path).c_str(), DELETE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                        FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
         if (handle == INVALID_HANDLE_VALUE) {
             DWORD error = GetLastError();
             if (error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION)

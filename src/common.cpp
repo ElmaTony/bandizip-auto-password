@@ -3,9 +3,26 @@
 #include <atomic>
 #include <bcrypt.h>
 #include <cstdio>
+#include <filesystem>
 #include <shlobj.h>
 
 namespace bzap {
+namespace {
+std::wstring ExtendedPath(const std::wstring &path) {
+    if (path.empty())
+        return {};
+    wchar_t full[32768];
+    DWORD n = GetFullPathNameW(path.c_str(), 32768, full, nullptr);
+    if (!n || n >= 32768)
+        return {};
+    std::wstring result(full, n);
+    if (result.compare(0, 4, L"\\\\?\\") == 0)
+        return result;
+    if (result.compare(0, 2, L"\\\\") == 0)
+        return L"\\\\?\\UNC\\" + result.substr(2);
+    return L"\\\\?\\" + result;
+}
+} // namespace
 std::wstring ModulePath(HMODULE module) {
     std::wstring path(32768, L'\0');
     DWORD n = GetModuleFileNameW(module, path.data(), (DWORD)path.size());
@@ -16,14 +33,28 @@ std::wstring ModulePath(HMODULE module) {
 }
 std::wstring Directory(const std::wstring &path) {
     auto n = path.find_last_of(L"\\/");
-    return n == std::wstring::npos ? L"" : path.substr(0, n);
+    if (n == std::wstring::npos)
+        return {};
+    if (n == 0)
+        return path.substr(0, 1);
+    if (n == 2 && path[1] == L':')
+        return path.substr(0, 3);
+    if (n == 6 && path.compare(0, 4, L"\\\\?\\") == 0 && path[5] == L':')
+        return path.substr(0, 7);
+    return path.substr(0, n);
 }
 std::wstring BaseName(const std::wstring &path) {
     auto n = path.find_last_of(L"\\/");
     return path.substr(n == std::wstring::npos ? 0 : n + 1);
 }
 std::wstring Join(const std::wstring &a, const std::wstring &b) {
-    return a.empty() ? b : a + L"\\" + b;
+    if (a.empty())
+        return b;
+    if (b.empty())
+        return a;
+    if (a.back() == L'\\' || a.back() == L'/')
+        return a + b;
+    return a + L"\\" + b;
 }
 bool EnsureDirectory(const std::wstring &path) {
     if (path.empty()) {
@@ -33,9 +64,25 @@ bool EnsureDirectory(const std::wstring &path) {
     int code = SHCreateDirectoryExW(nullptr, path.c_str(), nullptr);
     if (code == ERROR_SUCCESS)
         return true;
-    DWORD attributes = GetFileAttributesW(path.c_str());
-    if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY))
-        return true;
+    auto extended = ExtendedPath(path);
+    DWORD attributes = GetFileAttributesW(extended.empty() ? path.c_str() : extended.c_str());
+    if (attributes != INVALID_FILE_ATTRIBUTES) {
+        if (attributes & FILE_ATTRIBUTE_DIRECTORY)
+            return true;
+        SetLastError(ERROR_ALREADY_EXISTS);
+        return false;
+    }
+    if ((code == ERROR_FILENAME_EXCED_RANGE || code == ERROR_PATH_NOT_FOUND || code == ERROR_BAD_PATHNAME) &&
+        !extended.empty()) {
+        std::error_code ec;
+        if (std::filesystem::create_directories(extended, ec))
+            return true;
+        DWORD check = GetFileAttributesW(extended.c_str());
+        if (check != INVALID_FILE_ATTRIBUTES && (check & FILE_ATTRIBUTE_DIRECTORY))
+            return true;
+        SetLastError(ec ? (DWORD)ec.value() : (DWORD)code);
+        return false;
+    }
     SetLastError((DWORD)code);
     return false;
 }
@@ -74,12 +121,12 @@ std::wstring DefaultBandizipDirectory() {
 std::string Utf8(const std::wstring &s) {
     if (s.empty())
         return {};
-    int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, s.data(), (int)s.size(), nullptr, 0, nullptr,
-                                nullptr);
+    int n = WideCharToMultiByte(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0, nullptr, nullptr);
     if (n <= 0)
         return {};
     std::string out(n, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, s.data(), (int)s.size(), out.data(), n, nullptr, nullptr);
+    if (WideCharToMultiByte(CP_UTF8, 0, s.data(), (int)s.size(), out.data(), n, nullptr, nullptr) <= 0)
+        return {};
     return out;
 }
 std::wstring Wide(const std::string &s) {
@@ -281,6 +328,7 @@ Settings LoadSettings() {
     // explicit opt-in rather than carrying that default into single-pass mode.
     s.verify = GetPrivateProfileIntW(L"General", L"FullPreflight", 0, ini.c_str()) != 0;
     s.recycle = GetPrivateProfileIntW(L"General", L"RecycleAfterExtract", 0, ini.c_str()) != 0;
+    s.prompt = GetPrivateProfileIntW(L"General", L"PromptOnExhausted", 1, ini.c_str()) != 0;
     return s;
 }
 void Trace(const std::wstring &text) {
@@ -305,6 +353,11 @@ std::wstring SystemError(DWORD error) {
     std::wstring result = message ? message : L"未知错误";
     if (message)
         LocalFree(message);
+    while (!result.empty() &&
+           (result.back() == L'\r' || result.back() == L'\n' || result.back() == L' ' || result.back() == L'\t'))
+        result.pop_back();
+    if (result.empty())
+        result = L"未知错误";
     return result + L"（" + std::to_wstring(error) + L"）";
 }
 } // namespace bzap

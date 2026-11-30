@@ -1,8 +1,10 @@
 #include "common.hpp"
 #include "output_snapshot.hpp"
+#include "password_dialog.hpp"
 #include "password_store.hpp"
 #include "recycle.hpp"
 #include <cstdio>
+#include <filesystem>
 #include <mbedtls/blowfish.h>
 #include <string>
 #include <vector>
@@ -137,16 +139,62 @@ int wmain() {
     DWORD oldDataLength = GetEnvironmentVariableW(L"BZAP_DATA_DIR", oldData, 32768);
     SetEnvironmentVariableW(L"BZAP_DATA_DIR", settingsDirectory.c_str());
     auto settingsFile = Join(settingsDirectory, L"settings.ini");
-    Check(!LoadSettings().verify && !LoadSettings().recycle, "single pass and keep archives by default");
+    Check(!LoadSettings().verify && !LoadSettings().recycle && LoadSettings().prompt,
+          "single pass, prompt enabled, and keep archives by default");
     AtomicWrite(settingsFile, "[General]\nVerifyBeforeExtract=1\n");
     Check(!LoadSettings().verify, "legacy implicit preflight is not inherited");
-    AtomicWrite(settingsFile, "[General]\nFullPreflight=1\nRecycleAfterExtract=1\n");
-    Check(LoadSettings().verify && LoadSettings().recycle, "explicit extraction preferences");
+    AtomicWrite(settingsFile, "[General]\nFullPreflight=1\nRecycleAfterExtract=1\nPromptOnExhausted=0\n");
+    Check(LoadSettings().verify && LoadSettings().recycle && !LoadSettings().prompt,
+          "explicit extraction preferences");
     SetEnvironmentVariableW(L"BZAP_DATA_DIR", settingsFile.c_str());
     Check(DataDirectory().empty() && !LoadSettings().recycle, "invalid data directory uses safe defaults");
     SetEnvironmentVariableW(L"BZAP_DATA_DIR", oldDataLength && oldDataLength < 32768 ? oldData : nullptr);
     DeleteFileW(settingsFile.c_str());
     RemoveDirectoryW(settingsDirectory.c_str());
+
+    Check(Directory(L"C:\\foo.txt") == L"C:\\", "directory preserves drive root");
+    Check(Directory(L"\\\\?\\C:\\foo.txt") == L"\\\\?\\C:\\", "directory preserves extended drive root");
+    Check(Join(L"C:\\", L"file.txt") == L"C:\\file.txt", "join avoids duplicate separator");
+    Check(WithinOutputRoot(L"c:\\Temp\\Out", L"C:\\temp\\out\\sub\\proof.txt"),
+          "output root check is case-insensitive");
+    auto deniedMessage = SystemError(ERROR_ACCESS_DENIED);
+    Check(deniedMessage.find(L'\r') == std::wstring::npos &&
+              deniedMessage.find(L'\n') == std::wstring::npos,
+          "system error message trims trailing line breaks");
+    auto longDir = Join(Join(Join(path + L"-longdir", std::wstring(120, L'a')), std::wstring(120, L'b')),
+                        L"leaf");
+    Check(longDir.size() > MAX_PATH && EnsureDirectory(longDir), "ensure directory supports long paths");
+    std::error_code longDirError;
+    std::filesystem::remove_all(OutputPath(path + L"-longdir"), longDirError);
+    Check(!longDirError, "long directory test cleanup");
+
+    wchar_t oldNoUi[32768], oldManual[32768], oldPromptUi[32768];
+    DWORD oldNoUiLen = GetEnvironmentVariableW(L"BZAP_NO_UI", oldNoUi, 32768);
+    DWORD oldManualLen = GetEnvironmentVariableW(L"BZAP_TEST_MANUAL_PASSWORDS", oldManual, 32768);
+    DWORD oldPromptUiLen = GetEnvironmentVariableW(L"BZAP_TEST_PROMPT_UI", oldPromptUi, 32768);
+    SetEnvironmentVariableW(L"BZAP_NO_UI", L"1");
+    Check(!CanPromptForPassword(true) && !CanPromptForPassword(false), "no-ui blocks manual prompt");
+    SetEnvironmentVariableW(L"BZAP_NO_UI", nullptr);
+    Check(CanPromptForPassword(true) && !CanPromptForPassword(false), "prompt gating follows setting");
+    ResetPasswordPromptTestState();
+    SetEnvironmentVariableW(L"BZAP_TEST_MANUAL_PASSWORDS", L"manual-secret;#SKIP;#SKIP_ALL");
+    SetEnvironmentVariableW(L"BZAP_TEST_PROMPT_UI", L"1");
+    auto firstPrompt = PromptForPassword({L"C:\\tmp\\sample.zip", 5, false, false});
+    Check(firstPrompt.action == PromptAction::Submitted && firstPrompt.password == L"manual-secret" &&
+              !firstPrompt.skipRemaining,
+          "manual password dialog submits password");
+    auto secondPrompt = PromptForPassword({L"C:\\tmp\\sample.zip", 6, true, true});
+    Check(secondPrompt.action == PromptAction::Canceled && !secondPrompt.skipRemaining,
+          "manual password dialog supports skip");
+    auto thirdPrompt = PromptForPassword({L"C:\\tmp\\other.zip", 3, false, false});
+    Check(thirdPrompt.action == PromptAction::Canceled && thirdPrompt.skipRemaining,
+          "manual password dialog supports batch skip remaining");
+    ResetPasswordPromptTestState();
+    SetEnvironmentVariableW(L"BZAP_NO_UI", oldNoUiLen && oldNoUiLen < 32768 ? oldNoUi : nullptr);
+    SetEnvironmentVariableW(L"BZAP_TEST_MANUAL_PASSWORDS",
+                            oldManualLen && oldManualLen < 32768 ? oldManual : nullptr);
+    SetEnvironmentVariableW(L"BZAP_TEST_PROMPT_UI",
+                            oldPromptUiLen && oldPromptUiLen < 32768 ? oldPromptUi : nullptr);
 
     const unsigned char header[] = {0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c, 0, 4, 0xef, 0x50, 0xd7,
                                     0x23, 0x60, 0,    0,    0,    0,    0, 0, 0,    4,    0,

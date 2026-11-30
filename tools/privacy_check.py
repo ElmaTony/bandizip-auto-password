@@ -18,9 +18,9 @@ RUNTIME = {'BandizipAutoPassword.exe', 'ark.x64.dll', 'README.md', 'LICENSE',
 RUNTIME_DOCS = {'docs/AUDIT.md', 'assets/manager.png'}
 SOURCE = {'src/proxy.cpp', 'src/common.hpp', 'README.md', 'LICENSE'}
 SOURCE_BUILD = SOURCE | {'build.ps1', 'src/common.cpp', 'src/manager.cpp', 'src/manager.rc',
-                         'src/installer.cpp', 'src/password_store.cpp', 'src/reporting.cpp',
-                         'src/recycle.cpp', 'assets/app.ico', 'third_party/mbedtls/library/blowfish.c',
-                         'third_party/mbedtls/LICENSE'}
+                         'src/installer.cpp', 'src/password_store.cpp', 'src/password_dialog.cpp',
+                         'src/reporting.cpp', 'src/recycle.cpp', 'assets/app.ico',
+                         'third_party/mbedtls/library/blowfish.c', 'third_party/mbedtls/LICENSE'}
 FORBIDDEN = {'.pdb', '.log', '.dmp', '.jsonl', '.previous'}
 PRIVATE_NAMES = {'解压记录.txt', 'settings.ini', 'installation.ini'}
 PRIVATE_PATTERNS = (

@@ -23,11 +23,14 @@ inline bool SameOutputPath(const std::wstring &a, const std::wstring &b) {
 // A native rename can supply a different path. Let the host handle that path
 // without creating a placeholder or taking ownership for a retry.
 inline bool WithinOutputRoot(const std::wstring &root, const std::wstring &path) {
-    if (root.empty() || !std::filesystem::path(path).is_absolute())
+    auto normRoot = OutputPath(root);
+    if (normRoot.empty() || path.empty() || !std::filesystem::path(path).is_absolute())
         return false;
     auto full = OutputPath(path);
-    auto prefix = root.back() == L'\\' ? root : root + L'\\';
-    if (full.size() <= prefix.size() || full.compare(0, prefix.size(), prefix) != 0)
+    auto prefix = normRoot.back() == L'\\' ? normRoot : normRoot + L'\\';
+    if (full.size() <= prefix.size() ||
+        CompareStringOrdinal(full.c_str(), (int)prefix.size(), prefix.c_str(), (int)prefix.size(), TRUE) !=
+            CSTR_EQUAL)
         return false;
     for (size_t start = prefix.size(); start < full.size();) {
         auto end = full.find(L'\\', start);

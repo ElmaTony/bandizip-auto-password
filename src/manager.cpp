@@ -20,9 +20,10 @@ enum ControlId {
     VerifyCheck,
     BrowseButton,
     ClearButton,
-    RecycleCheck
+    RecycleCheck,
+    PromptCheck
 };
-HWND mainWindow, directoryText, enabledCheck, notifyCheck, verifyCheck, recycleCheck;
+HWND mainWindow, directoryText, enabledCheck, notifyCheck, verifyCheck, recycleCheck, promptCheck;
 HFONT bodyFont, smallFont, titleFont, headingFont;
 HBRUSH whiteBrush;
 UINT dpi = 96;
@@ -57,19 +58,27 @@ void Card(HDC dc, RECT r, COLORREF fill) {
     SelectObject(dc, pen);
     DeleteObject(b);
 }
+void Layout();
 void MakeFonts() {
-    for (auto f : {bodyFont, smallFont, titleFont, headingFont})
-        if (f)
-            DeleteObject(f);
     auto font = [](int size, int weight) {
         return CreateFontW(-S(size), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH,
                            L"Microsoft YaHei UI");
     };
-    bodyFont = font(15, FW_NORMAL);
-    smallFont = font(12, FW_NORMAL);
-    titleFont = font(28, FW_SEMIBOLD);
-    headingFont = font(18, FW_SEMIBOLD);
+    HFONT newBody = font(15, FW_NORMAL);
+    HFONT newSmall = font(12, FW_NORMAL);
+    HFONT newTitle = font(28, FW_SEMIBOLD);
+    HFONT newHeading = font(18, FW_SEMIBOLD);
+    HFONT oldFonts[] = {bodyFont, smallFont, titleFont, headingFont};
+    bodyFont = newBody;
+    smallFont = newSmall;
+    titleFont = newTitle;
+    headingFont = newHeading;
+    if (mainWindow)
+        Layout();
+    for (auto f : oldFonts)
+        if (f)
+            DeleteObject(f);
 }
 void Refresh() {
     auto settings = preview ? Settings() : LoadSettings();
@@ -105,6 +114,7 @@ void Refresh() {
     SendMessageW(notifyCheck, BM_SETCHECK, settings.notify ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(verifyCheck, BM_SETCHECK, settings.verify ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(recycleCheck, BM_SETCHECK, settings.recycle ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(promptCheck, BM_SETCHECK, settings.prompt ? BST_CHECKED : BST_UNCHECKED, 0);
     SetWindowTextW(GetDlgItem(mainWindow, InstallButton),
                    installStatus.updateAvailable ? L"更新接入" : installStatus.installed ? L"修复接入" : L"安装接入");
     EnableWindow(GetDlgItem(mainWindow, InstallButton),
@@ -135,30 +145,33 @@ void DrawScene(HDC dc) {
     Text(dc, L"安装位置", Rect(32, 280, 500, 24), bodyFont, Ink);
     Card(dc, Rect(32, 316, 856, 56), RGB(255, 255, 255));
     Text(dc, L"解压偏好", Rect(32, 395, 500, 24), bodyFont, Ink);
-    Card(dc, Rect(32, 432, 856, 160), RGB(255, 255, 255));
+    Card(dc, Rect(32, 432, 856, 196), RGB(255, 255, 255));
     Text(dc, L"使用 Bandizip 内已有的密码", Rect(478, 444, 382, 30), smallFont, Muted);
     Text(dc, L"列出未完成的压缩包", Rect(478, 480, 382, 30), smallFont, Muted);
     Text(dc, L"额外读取并解压一次，增加耗时", Rect(478, 516, 382, 30), smallFont, Muted);
     Text(dc, L"仅完整解压成功；含已确认的分卷", Rect(478, 552, 382, 30), smallFont, Muted);
-    Text(dc, L"Windows x64  ·  本地处理  ·  无需常驻助手", Rect(32, 674, 810, 20), smallFont, Muted);
+    Text(dc, L"弹窗输入密码继续解压，不修改密码库", Rect(478, 588, 382, 30), smallFont, Muted);
+    Text(dc, L"Windows x64  ·  本地处理  ·  无需常驻助手", Rect(32, 710, 810, 20), smallFont, Muted);
     RestoreDC(dc, saved);
 }
-HWND Control(const wchar_t *kind, const wchar_t *text, DWORD style, int x, int y, int w, int h, int id) {
+HWND Control(const wchar_t *kind, const wchar_t *text, DWORD style, int id) {
     if (_wcsicmp(kind, L"BUTTON") == 0) style |= BS_NOTIFY;
-    auto c = CreateWindowExW(0, kind, text, WS_CHILD | WS_VISIBLE | style, S(x), S(y), S(w), S(h), mainWindow,
+    auto c = CreateWindowExW(0, kind, text, WS_CHILD | WS_VISIBLE | style, 0, 0, 1, 1, mainWindow,
                              (HMENU)(INT_PTR)id, GetModuleHandleW(nullptr), nullptr);
     SendMessageW(c, WM_SETFONT, (WPARAM)bodyFont, TRUE);
     return c;
 }
 void Layout() {
     const int ids[] = {InstallButton, RemoveButton, RecordsButton, ClearButton, RefreshButton, BrowseButton,
-                       EnabledCheck,  NotifyCheck,  VerifyCheck,   200,         RecycleCheck};
-    const int boxes[][4] = {{32, 616, 180, 44},  {228, 616, 140, 44}, {384, 616, 140, 44},
-                            {540, 616, 140, 44}, {748, 616, 140, 44}, {776, 326, 96, 36},
+                       EnabledCheck,  NotifyCheck,  VerifyCheck,   200,         RecycleCheck,  PromptCheck};
+    const int boxes[][4] = {{32, 652, 180, 44},  {228, 652, 140, 44}, {384, 652, 140, 44},
+                            {540, 652, 140, 44}, {748, 652, 140, 44}, {776, 326, 96, 36},
                             {56, 444, 400, 30},  {56, 480, 400, 30},  {56, 516, 400, 30},
-                            {50, 332, 710, 28},  {56, 552, 400, 30}};
-    for (int i = 0; i < 11; i++) {
+                            {50, 332, 710, 28},  {56, 552, 400, 30},  {56, 588, 400, 30}};
+    for (int i = 0; i < 12; i++) {
         auto c = GetDlgItem(mainWindow, ids[i]);
+        if (!c)
+            continue;
         MoveWindow(c, S(boxes[i][0]) - scrollX, S(boxes[i][1]) - scrollY, S(boxes[i][2]), S(boxes[i][3]), TRUE);
         SendMessageW(c, WM_SETFONT, (WPARAM)bodyFont, TRUE);
     }
@@ -170,11 +183,11 @@ void UpdateViewport() {
     for (int pass = 0; pass < 3; ++pass) {
         RECT client; GetClientRect(mainWindow, &client);
         scrollX = ScrollPosition(scrollX, S(920), client.right);
-        scrollY = ScrollPosition(scrollY, S(714), client.bottom);
+        scrollY = ScrollPosition(scrollY, S(750), client.bottom);
         SCROLLINFO horizontal{sizeof(SCROLLINFO), SIF_RANGE | SIF_PAGE | SIF_POS,
                               0, S(920) - 1, (UINT)client.right, scrollX, 0};
         SCROLLINFO vertical{sizeof(SCROLLINFO), SIF_RANGE | SIF_PAGE | SIF_POS,
-                            0, S(714) - 1, (UINT)client.bottom, scrollY, 0};
+                            0, S(750) - 1, (UINT)client.bottom, scrollY, 0};
         SetScrollInfo(mainWindow, SB_HORZ, &horizontal, TRUE);
         SetScrollInfo(mainWindow, SB_VERT, &vertical, TRUE);
     }
@@ -217,7 +230,8 @@ void SaveSettings() {
     for (auto item : {std::pair<const char *, HWND>{"Enabled", enabledCheck},
                       {"NotifyFailures", notifyCheck},
                       {"FullPreflight", verifyCheck},
-                      {"RecycleAfterExtract", recycleCheck}})
+                      {"RecycleAfterExtract", recycleCheck},
+                      {"PromptOnExhausted", promptCheck}})
         data += std::string(item.first) + "=" +
                 (SendMessageW(item.second, BM_GETCHECK, 0, 0) == BST_CHECKED ? "1" : "0") + "\r\n";
     auto directory = DataDirectory();
@@ -251,13 +265,35 @@ void Browse() {
     }
     dialog->Release();
 }
+std::wstring QuoteCommandArg(const std::wstring &arg) {
+    if (!arg.empty() && arg.find_first_of(L" \t\n\v\"") == std::wstring::npos && arg.back() != L'\\')
+        return arg;
+    std::wstring out = L"\"";
+    size_t backslashes = 0;
+    for (wchar_t c : arg) {
+        if (c == L'\\') {
+            ++backslashes;
+        } else if (c == L'"') {
+            out.append(backslashes * 2 + 1, L'\\');
+            out.push_back(L'"');
+            backslashes = 0;
+        } else {
+            out.append(backslashes, L'\\');
+            out.push_back(c);
+            backslashes = 0;
+        }
+    }
+    out.append(backslashes * 2, L'\\');
+    out.push_back(L'"');
+    return out;
+}
 void Manage(bool install) {
     if (preview || elevation)
         return;
     auto result = install ? Install(installDirectory, packageDirectory) : Uninstall(installDirectory);
     if (!result.ok && result.code == ERROR_ACCESS_DENIED && !IsUserAnAdmin()) {
-        auto args = std::wstring(install ? L"--install" : L"--uninstall") + L" --directory \"" +
-                    installDirectory + L"\"";
+        auto args = std::wstring(install ? L"--install" : L"--uninstall") + L" --directory " +
+                    QuoteCommandArg(installDirectory);
         auto self = ModulePath();
         SHELLEXECUTEINFOW info = {sizeof(info)};
         info.fMask = SEE_MASK_NOCLOSEPROCESS;
@@ -313,23 +349,19 @@ LRESULT CALLBACK WindowProc(HWND window, UINT msg, WPARAM w, LPARAM l) {
         dpi = preview && previewDpi ? previewDpi : GetDpiForWindow(window);
         MakeFonts();
         whiteBrush = CreateSolidBrush(RGB(255, 255, 255));
-        directoryText =
-            Control(L"EDIT", L"", ES_READONLY | ES_AUTOHSCROLL | WS_TABSTOP, 50, 332, 710, 28, 200);
-        enabledCheck = Control(L"BUTTON", L"自动尝试保存的密码", BS_AUTOCHECKBOX | WS_TABSTOP, 56, 444, 400,
-                               32, EnabledCheck);
-        notifyCheck = Control(L"BUTTON", L"失败时显示汇总提醒", BS_AUTOCHECKBOX | WS_TABSTOP, 56, 489, 400,
-                              32, NotifyCheck);
-        verifyCheck = Control(L"BUTTON", L"完整预校验（可选）", BS_AUTOCHECKBOX | WS_TABSTOP, 56, 534, 400,
-                              32, VerifyCheck);
-        recycleCheck = Control(L"BUTTON", L"成功解压后移入回收站", BS_AUTOCHECKBOX | WS_TABSTOP, 56, 552, 400,
-                               30, RecycleCheck);
+        directoryText = Control(L"EDIT", L"", ES_READONLY | ES_AUTOHSCROLL | WS_TABSTOP, 200);
+        enabledCheck = Control(L"BUTTON", L"自动尝试保存的密码", BS_AUTOCHECKBOX | WS_TABSTOP, EnabledCheck);
+        notifyCheck = Control(L"BUTTON", L"失败时显示汇总提醒", BS_AUTOCHECKBOX | WS_TABSTOP, NotifyCheck);
+        verifyCheck = Control(L"BUTTON", L"完整预校验（可选）", BS_AUTOCHECKBOX | WS_TABSTOP, VerifyCheck);
+        recycleCheck = Control(L"BUTTON", L"成功解压后移入回收站", BS_AUTOCHECKBOX | WS_TABSTOP, RecycleCheck);
+        promptCheck = Control(L"BUTTON", L"密码均不匹配时手动输入", BS_AUTOCHECKBOX | WS_TABSTOP, PromptCheck);
         for (auto item : {std::pair<int, const wchar_t *>{InstallButton, L"安装接入"},
                           {RemoveButton, L"卸载插件"},
                           {RecordsButton, L"查看记录"},
                           {ClearButton, L"清除记录"},
                           {RefreshButton, L"刷新状态"},
                           {BrowseButton, L"更改"}})
-            Control(L"BUTTON", item.second, BS_OWNERDRAW | WS_TABSTOP, 0, 0, 1, 1, item.first);
+            Control(L"BUTTON", item.second, BS_OWNERDRAW | WS_TABSTOP, item.first);
         Layout();
         Refresh();
         return 0;
@@ -433,6 +465,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT msg, WPARAM w, LPARAM l) {
         case NotifyCheck:
         case VerifyCheck:
         case RecycleCheck:
+        case PromptCheck:
             SaveSettings();
             break;
         }
@@ -492,16 +525,24 @@ bool RenderPreview(const std::wstring &path) {
     ReleaseDC(mainWindow, screen);
     return rendered && AtomicWrite(path, bytes);
 }
+struct ComScope {
+    HRESULT hr;
+    ComScope() : hr(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)) {}
+    ~ComScope() {
+        if (SUCCEEDED(hr))
+            CoUninitialize();
+    }
+};
 } // namespace
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    ComScope com;
     INITCOMMONCONTROLSEX controls = {sizeof(controls), ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&controls);
     packageDirectory = Directory(ModulePath());
     installDirectory = DefaultBandizipDirectory();
     int argc = 0;
     auto argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    bool install = false, remove = false, quiet = false, status = false;
+    bool install = false, remove = false, quiet = false, status = false, records = false;
     std::wstring output, render;
     for (int i = 1; i < argc; i++) {
         std::wstring arg = argv[i];
@@ -528,12 +569,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             installDirectory = argv[++i];
         else if (arg == L"--result" && i + 1 < argc)
             output = argv[++i];
-        else if (arg == L"--records") {
-            ShowRecords();
-            return 0;
-        }
+        else if (arg == L"--records")
+            records = true;
     }
-    LocalFree(argv);
+    if (argv)
+        LocalFree(argv);
+    if (records) {
+        ShowRecords();
+        return 0;
+    }
     if (status) {
         auto s = GetInstallStatus(installDirectory);
         auto text = "{\"supported\":" + std::string(s.supported ? "true" : "false") +
@@ -570,7 +614,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     cls.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(101));
     RegisterClassW(&cls);
     dpi = previewDpi && preview ? previewDpi : GetDpiForSystem();
-    RECT size = Rect(0, 0, 920, 714);
+    RECT size = Rect(0, 0, 920, 750);
     DWORD style = WS_OVERLAPPEDWINDOW;
     AdjustWindowRectExForDpi(&size, style, FALSE, 0, dpi);
     POINT cursor{}; GetCursorPos(&cursor);
@@ -588,7 +632,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     if (!window)
         return 1;
     if (!render.empty()) {
-        if (previewBottom) { scrollY = S(714); UpdateViewport(); }
+        if (previewBottom) { scrollY = S(750); UpdateViewport(); }
         bool ok = RenderPreview(render);
         DestroyWindow(window);
         return ok ? 0 : 1;
@@ -601,6 +645,5 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             DispatchMessageW(&message);
         }
     }
-    CoUninitialize();
     return 0;
 }

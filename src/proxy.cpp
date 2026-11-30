@@ -1,6 +1,7 @@
 #include "ark_abi.hpp"
 #include "common.hpp"
 #include "output_snapshot.hpp"
+#include "password_dialog.hpp"
 #include "password_store.hpp"
 #include "recycle.hpp"
 #include "reporting.hpp"
@@ -25,10 +26,39 @@ Factory originalCreate = nullptr, originalCompressor = nullptr;
 bool enabledBuild = false;
 using ExitFunction = void(WINAPI *)(UINT);
 ExitFunction originalExit = nullptr;
-std::mutex contextMutex;
+std::mutex contextMutex, sessionPasswordMutex;
+std::vector<std::wstring> sessionManualPasswords;
+std::atomic<bool> skipRemainingPrompts{false};
 struct Context;
 std::unordered_map<void *, std::shared_ptr<Context>> contexts;
 thread_local std::unordered_map<Context *, const ark::FileItem *> currentItems;
+
+void RememberManualPassword(const std::wstring &password) {
+    if (password.empty())
+        return;
+    std::lock_guard<std::mutex> guard(sessionPasswordMutex);
+    if (sessionManualPasswords.size() >= 256)
+        return;
+    if (std::find(sessionManualPasswords.begin(), sessionManualPasswords.end(), password) ==
+        sessionManualPasswords.end())
+        sessionManualPasswords.push_back(password);
+}
+std::vector<std::wstring> SnapshotSessionPasswords() {
+    std::lock_guard<std::mutex> guard(sessionPasswordMutex);
+    return sessionManualPasswords;
+}
+void ClearSessionPasswords() {
+    std::lock_guard<std::mutex> guard(sessionPasswordMutex);
+    for (auto &s : sessionManualPasswords)
+        if (!s.empty())
+            SecureZeroMemory(s.data(), s.size() * sizeof(wchar_t));
+    sessionManualPasswords.clear();
+}
+void ResetSessionStateForTests() {
+    ClearSessionPasswords();
+    skipRemainingPrompts.store(false);
+    ResetPasswordPromptTestState();
+}
 
 BOOL CALLBACK LoadOriginal(PINIT_ONCE, void *, void **) {
     auto path = Join(Directory(ModulePath(ownModule)), OriginalDllName);
@@ -46,6 +76,7 @@ void WINAPI ExitHook(UINT code) {
         FinishNotifications();
     } catch (...) {
     }
+    ClearSessionPasswords();
     originalExit(code);
 }
 void HookExit() {
@@ -98,10 +129,20 @@ BOOL CALLBACK EnableBuild(PINIT_ONCE, void *, void **) {
     return TRUE;
 }
 struct Plan {
-    size_t next = 0;
+    size_t next = 0, offeredCount = 0;
     size_t lastVerificationRetry = SIZE_MAX, lastDiskRetry = SIZE_MAX;
     int last = -1, confirmed = -1;
-    bool confirmedOffered = false;
+    bool confirmedOffered = false, manualPrompted = false;
+    std::wstring pendingManualPassword;
+    void ClearPending() {
+        if (!pendingManualPassword.empty()) {
+            SecureZeroMemory(pendingManualPassword.data(), pendingManualPassword.size() * sizeof(wchar_t));
+            pendingManualPassword.clear();
+        }
+    }
+    ~Plan() {
+        ClearPending();
+    }
 };
 struct EventProxy;
 struct Context {
@@ -111,6 +152,7 @@ struct Context {
     std::mutex mutex;
     std::vector<std::unique_ptr<EventProxy>> eventObjects;
     PasswordStore store;
+    std::vector<std::wstring> candidates;
     Settings settings;
     std::unordered_map<const ark::FileItem *, Plan> plans;
     std::wstring path;
@@ -128,6 +170,7 @@ struct Context {
     std::vector<int> selection;
     std::atomic<bool> recycleBlocked{false};
     std::atomic<bool> preflight{false}, exhausted{false}, canceled{false}, ambiguous{false};
+    std::atomic<bool> promptCanceled{false};
     std::atomic<bool> hadDataError{false};
     std::atomic<bool> outputChanged{false};
     std::atomic<ark::Error> verificationError{0}, terminalError{0};
@@ -138,6 +181,9 @@ struct Context {
     std::atomic<unsigned> openingAttempts{0};
     std::atomic<ark::Error> lastError{0}, overrideError{0};
     bool reported = false;
+    ~Context() {
+        ClearCandidates();
+    }
     bool ObserveSource(const wchar_t *name, bool used = false) {
         if (!name || !*name)
             return false;
@@ -282,15 +328,57 @@ struct Context {
         Trace(L"RECYCLE_QUEUED count=" + std::to_wstring(pendingSources.size()) + L" " + path);
         FinishRecycle(false);
     }
+    void ClearCandidates() {
+        for (auto &s : candidates)
+            if (!s.empty())
+                SecureZeroMemory(s.data(), s.size() * sizeof(wchar_t));
+        candidates.clear();
+    }
+    void BuildCandidates() {
+        ClearCandidates();
+        if (passThrough || !settings.enabled)
+            return;
+        if (store.status == StoreStatus::Ready) {
+            for (const auto &p : store.passwords)
+                if (!p.empty() && std::find(candidates.begin(), candidates.end(), p) == candidates.end())
+                    candidates.push_back(p);
+        }
+        if (store.status == StoreStatus::Ready || store.status == StoreStatus::Empty) {
+            auto session = SnapshotSessionPasswords();
+            for (auto &p : session) {
+                if (!p.empty() && std::find(candidates.begin(), candidates.end(), p) == candidates.end())
+                    candidates.push_back(std::move(p));
+                else if (!p.empty())
+                    SecureZeroMemory(p.data(), p.size() * sizeof(wchar_t));
+            }
+        }
+    }
+    int AdoptManualPassword(const std::wstring &password) {
+        if (password.empty())
+            return -1;
+        RememberManualPassword(password);
+        auto it = std::find(candidates.begin(), candidates.end(), password);
+        if (it != candidates.end())
+            return (int)(it - candidates.begin());
+        candidates.push_back(password);
+        return (int)candidates.size() - 1;
+    }
     void Refresh() {
         settings = LoadSettings();
         store = PasswordStore();
         if (settings.enabled && !passThrough)
             store = ReadPasswordStore();
+        BuildCandidates();
     }
     bool CanMatch() const {
-        return !passThrough && settings.enabled && store.status == StoreStatus::Ready &&
-               !store.passwords.empty();
+        return !passThrough && settings.enabled && !candidates.empty() &&
+               (store.status == StoreStatus::Ready || store.status == StoreStatus::Empty);
+    }
+    bool CanInteractivePrompt() const {
+        return !passThrough && settings.enabled && !skipRemainingPrompts.load() &&
+               (store.status == StoreStatus::Ready ||
+                (store.status == StoreStatus::Empty && !candidates.empty())) &&
+               CanPromptForPassword(settings.prompt);
     }
     bool CanRetry(ark::Error error, const ark::FileItem *item) {
         if (!canResume || preflight || exhausted || canceled || !CanMatch() ||
@@ -298,7 +386,8 @@ struct Context {
             return false;
         std::lock_guard<std::mutex> guard(mutex);
         auto plan = plans.find(item);
-        return plan != plans.end() && plan->second.last >= 0 && plan->second.next < store.passwords.size();
+        return plan != plans.end() && (plan->second.last >= 0 || plan->second.last == -2) &&
+               (plan->second.next < candidates.size() || CanInteractivePrompt());
     }
     ark::Error RawError() {
         return ark::Method<ark::Error(WINAPI *)(void *)>(original, 36)(object);
@@ -310,14 +399,14 @@ struct Context {
         hadDataError = true;
         std::lock_guard<std::mutex> guard(mutex);
         auto found = plans.find(item);
-        if (found == plans.end() || found->second.last < 0)
+        if (found == plans.end() || (found->second.last < 0 && found->second.last != -2))
             return;
         auto &plan = found->second;
         plan.confirmed = -1;
-        if (plan.next >= store.passwords.size()) {
+        if (plan.next >= candidates.size() && !CanInteractivePrompt()) {
             exhausted = true;
-        } else if (plan.lastVerificationRetry != plan.next) {
-            plan.lastVerificationRetry = plan.next;
+        } else if (plan.lastVerificationRetry != plan.offeredCount) {
+            plan.lastVerificationRetry = plan.offeredCount;
             ambiguous = true;
         }
     }
@@ -371,6 +460,7 @@ struct Context {
         passThrough = nativeOnly;
         exhausted = false;
         canceled = false;
+        promptCanceled = false;
         ambiguous = false;
         hadDataError = false;
         outputChanged = false;
@@ -385,6 +475,9 @@ struct Context {
         if (reported || !settings.enabled || passThrough)
             return;
         if (success && attempts.load() == 0)
+            return;
+        if (!success && attempts.load() == 0 && !outputChanged && !exhausted && !promptCanceled &&
+            !CanMatch())
             return;
         Result result;
         result.archive = path.empty() ? L"（未能识别名称的压缩包）" : path;
@@ -407,7 +500,8 @@ struct Context {
         else
             result.outcome = L"error";
         reported = true;
-        RecordResult(result, settings.notify && !success && (outputChanged || exhausted || hadDataError));
+        RecordResult(result, settings.notify && !success &&
+                                 (outputChanged || exhausted || (hadDataError && attempts.load() > 0)));
     }
 };
 std::shared_ptr<Context> Find(void *object) {
@@ -585,8 +679,18 @@ struct EventProxy : ark::Events {
         if (error == 0) {
             std::lock_guard<std::mutex> guard(context->mutex);
             auto p = context->plans.find(key);
-            if (p != context->plans.end() && p->second.last >= 0)
-                p->second.confirmed = p->second.last;
+            if (p != context->plans.end()) {
+                if (p->second.last == -2 && !p->second.pendingManualPassword.empty()) {
+                    int adopted = context->AdoptManualPassword(p->second.pendingManualPassword);
+                    p->second.ClearPending();
+                    if (adopted >= 0) {
+                        p->second.last = adopted;
+                        p->second.next = context->candidates.size();
+                    }
+                }
+                if (p->second.last >= 0)
+                    p->second.confirmed = p->second.last;
+            }
         }
         bool retry = context->CanRetry(error, key);
         if (error && context->preflight)
@@ -646,7 +750,7 @@ struct EventProxy : ark::Events {
             stop = TRUE;
             return;
         }
-        if (context->exhausted) {
+        if (context->exhausted || context->promptCanceled) {
             stop = TRUE;
             return;
         }
@@ -719,35 +823,84 @@ struct EventProxy : ark::Events {
         }
         try {
             std::wstring chosen;
+            bool needPrompt = false;
+            PromptRequest promptRequest;
+            const ark::FileItem *key = item;
+            if (!key) {
+                auto current = currentItems.find(context);
+                if (current != currentItems.end())
+                    key = current->second;
+            }
             {
                 std::lock_guard<std::mutex> guard(context->mutex);
-                auto key = item;
-                if (!key) {
-                    auto current = currentItems.find(context);
-                    if (current != currentItems.end())
-                        key = current->second;
-                }
                 auto &plan = context->plans[key];
                 int index = -1;
-                if (plan.confirmed >= 0 && !plan.confirmedOffered) {
+                if (plan.confirmed >= 0 && !plan.confirmedOffered &&
+                    (size_t)plan.confirmed < context->candidates.size()) {
                     index = plan.confirmed;
                     plan.confirmedOffered = true;
-                } else if (why == 1)
+                } else if (why == 1) {
                     plan.confirmed = -1;
+                }
                 if (index < 0) {
-                    if (plan.next >= context->store.passwords.size()) {
+                    if (plan.next < context->candidates.size()) {
+                        index = (int)plan.next++;
+                    } else if (context->CanInteractivePrompt()) {
+                        needPrompt = true;
+                        promptRequest.archivePath = context->path;
+                        promptRequest.triedCount = context->attempts.load();
+                        promptRequest.retryAfterFailure = plan.manualPrompted;
+                        promptRequest.crcAmbiguous =
+                            plan.manualPrompted && context->hadDataError.load();
+                    } else {
                         context->exhausted = true;
                         context->lastError = ark::PasswordWrong;
                         answer = 1;
                         Trace(L"PASSWORDS_EXHAUSTED " + context->path);
                         return;
                     }
-                    index = (int)plan.next++;
                 }
-                plan.last = index;
-                chosen = context->store.passwords[(size_t)index];
-                context->attempts++;
-                Trace(L"TRY_SAVED index=" + std::to_wstring(index + 1));
+                if (!needPrompt) {
+                    plan.last = index;
+                    plan.offeredCount++;
+                    chosen = context->candidates[(size_t)index];
+                    context->attempts++;
+                    Trace(index < (int)context->store.passwords.size()
+                              ? L"TRY_SAVED index=" + std::to_wstring(index + 1)
+                              : L"TRY_SESSION_MANUAL");
+                }
+            }
+            if (needPrompt) {
+                auto response = PromptForPassword(promptRequest);
+                std::lock_guard<std::mutex> guard(context->mutex);
+                auto &plan = context->plans[key];
+                if (response.action == PromptAction::Submitted && !response.password.empty()) {
+                    plan.pendingManualPassword = std::move(response.password);
+                    plan.last = -2;
+                    plan.offeredCount++;
+                    plan.manualPrompted = true;
+                    chosen = plan.pendingManualPassword;
+                    context->attempts++;
+                    Trace(L"TRY_MANUAL");
+                } else {
+                    if (response.skipRemaining) {
+                        skipRemainingPrompts = true;
+                        context->exhausted = true;
+                        context->lastError = ark::PasswordWrong;
+                    } else if (response.action == PromptAction::Canceled) {
+                        context->promptCanceled = true;
+                        context->canceled = true;
+                        context->recycleBlocked = true;
+                        context->lastError = ark::Canceled;
+                    } else {
+                        context->exhausted = true;
+                        context->lastError = ark::PasswordWrong;
+                    }
+                    answer = 1;
+                    Trace(response.skipRemaining ? L"PASSWORDS_EXHAUSTED " + context->path
+                                                 : L"MANUAL_PROMPT_SKIPPED " + context->path);
+                    return;
+                }
             }
             destination->Set(chosen.c_str());
             SecureZeroMemory(chosen.data(), chosen.size() * sizeof(wchar_t));
@@ -787,6 +940,7 @@ void WINAPI ReleaseHook(void *object) {
     *(void ***)object = c->original;
     ark::Method<void(WINAPI *)(void *)>(c->original, 0)(object);
     c->FinishRecycle(true);
+    c->ClearCandidates();
     c->store.Clear();
     currentItems.erase(c.get());
     Trace(L"CONTEXT_RELEASED");
@@ -802,12 +956,13 @@ void WINAPI CloseHook(void *object) {
     ark::Method<void(WINAPI *)(void *)>(c->original, 6)(object);
     c->FinishRecycle(true);
 }
-int OpenWithRetry(const std::shared_ptr<Context> &c, const wchar_t *file, const wchar_t *password,
-                  const std::function<int(const wchar_t *)> &open) {
+int OpenWithRetry(const std::shared_ptr<Context> &c, const wchar_t *file,
+                  const std::function<int()> &firstOpen,
+                  const std::function<int(const wchar_t *)> &openWide) {
     Activity activity;
     c->Reset(file);
     Trace(L"OPEN " + c->path);
-    int result = open(password);
+    int result = firstOpen();
     if (!result && c->CanMatch()) {
         for (;;) {
             auto error = c->RawError();
@@ -818,20 +973,62 @@ int OpenWithRetry(const std::shared_ptr<Context> &c, const wchar_t *file, const 
             {
                 std::lock_guard<std::mutex> guard(c->mutex);
                 auto &plan = c->plans[nullptr];
-                if (plan.next >= c->store.passwords.size()) {
-                    c->exhausted = true;
+                if (plan.next >= c->candidates.size())
                     break;
-                }
                 auto index = plan.next++;
                 plan.last = (int)index;
-                candidate = c->store.passwords[index];
+                plan.offeredCount++;
+                candidate = c->candidates[index];
                 c->attempts++;
-                Trace(L"TRY_SAVED index=" + std::to_wstring(index + 1) + L" opening");
+                Trace(index < c->store.passwords.size()
+                          ? L"TRY_SAVED index=" + std::to_wstring(index + 1) + L" opening"
+                          : L"TRY_SESSION_MANUAL opening");
             }
-            result = open(candidate.c_str());
+            result = openWide(candidate.c_str());
             SecureZeroMemory(candidate.data(), candidate.size() * sizeof(wchar_t));
             if (result)
                 break;
+        }
+        if (!result && ark::PasswordError(c->RawError()) && !c->exhausted && !c->canceled) {
+            if (!c->CanInteractivePrompt()) {
+                c->exhausted = true;
+            } else {
+                bool retryAfterFailure = false;
+                for (;;) {
+                    auto error = c->RawError();
+                    c->lastError = error;
+                    if (!ark::PasswordError(error))
+                        break;
+                    PromptRequest req{c->path, c->attempts.load(), retryAfterFailure, false};
+                    auto response = PromptForPassword(req);
+                    if (response.action != PromptAction::Submitted || response.password.empty()) {
+                        if (response.skipRemaining) {
+                            skipRemainingPrompts = true;
+                            c->exhausted = true;
+                        } else if (response.action == PromptAction::Canceled) {
+                            c->promptCanceled = true;
+                            c->canceled = true;
+                        } else {
+                            c->exhausted = true;
+                        }
+                        break;
+                    }
+                    retryAfterFailure = true;
+                    c->attempts++;
+                    Trace(L"TRY_MANUAL opening");
+                    result = openWide(response.password.c_str());
+                    if (result) {
+                        std::lock_guard<std::mutex> guard(c->mutex);
+                        int idx = c->AdoptManualPassword(response.password);
+                        auto &plan = c->plans[nullptr];
+                        plan.last = idx;
+                        plan.confirmed = idx;
+                        plan.next = c->candidates.size();
+                        plan.offeredCount++;
+                        break;
+                    }
+                }
+            }
         }
     }
     if (result)
@@ -842,7 +1039,7 @@ int OpenWithRetry(const std::shared_ptr<Context> &c, const wchar_t *file, const 
     if (!result) {
         // Tell the native host this archive was skipped, so it does not open an
         // extra password dialog after our saved-password list is exhausted.
-        if (c->exhausted) {
+        if (c->exhausted || c->promptCanceled) {
             c->overrideError = ark::Canceled;
             c->openingRejected = true;
         }
@@ -855,30 +1052,29 @@ int WINAPI OpenWHook(void *object, const wchar_t *path, const wchar_t *password)
     if (!c)
         return FALSE;
     auto open = ark::Method<int(WINAPI *)(void *, const wchar_t *, const wchar_t *)>(c->original, 4);
-    return OpenWithRetry(c, path, password, [=](const wchar_t *p) { return open(object, path, p); });
+    return OpenWithRetry(
+        c, path, [=] { return open(object, path, password); },
+        [=](const wchar_t *p) { return open(object, path, p); });
 }
 int WINAPI OpenAHook(void *object, const char *path, const char *password) {
     auto c = Find(object);
     if (!c)
         return FALSE;
-    auto open = ark::Method<int(WINAPI *)(void *, const char *, const char *)>(c->original, 5);
-    int n = path ? MultiByteToWideChar(CP_ACP, 0, path, -1, nullptr, 0) : 0;
-    std::wstring w(n, L'\0');
-    if (n) {
-        MultiByteToWideChar(CP_ACP, 0, path, -1, w.data(), n);
-        w.pop_back();
+    auto openA = ark::Method<int(WINAPI *)(void *, const char *, const char *)>(c->original, 5);
+    auto openW = ark::Method<int(WINAPI *)(void *, const wchar_t *, const wchar_t *)>(c->original, 4);
+    std::wstring w;
+    if (path) {
+        int n = MultiByteToWideChar(CP_ACP, 0, path, -1, nullptr, 0);
+        if (n > 0) {
+            w.resize((size_t)n, L'\0');
+            MultiByteToWideChar(CP_ACP, 0, path, -1, w.data(), n);
+            w.pop_back();
+        }
     }
-    Activity activity;
-    c->Reset(w.c_str());
-    int result = open(object, path, password);
-    if (!result && c->CanMatch() && ark::PasswordError(c->RawError())) {
-        auto openW = ark::Method<int(WINAPI *)(void *, const wchar_t *, const wchar_t *)>(c->original, 4);
-        return OpenWithRetry(c, w.c_str(), nullptr,
-                             [=](const wchar_t *p) { return openW(object, w.c_str(), p); });
-    }
-    if (!result)
-        c->Record(false, true);
-    return result;
+    const wchar_t *widePath = path ? w.c_str() : nullptr;
+    return OpenWithRetry(
+        c, widePath, [=] { return openA(object, path, password); },
+        [=](const wchar_t *p) { return openW(object, widePath, p); });
 }
 bool Verify(const std::shared_ptr<Context> &c, const std::function<int(ark::Output *)> &verify) {
     struct Phase {
@@ -988,6 +1184,7 @@ int Execute(void *object, const std::function<int()> &extract,
     c->reported = false;
     c->completed = 0;
     c->canceled = false;
+    c->promptCanceled = false;
     c->overrideError = 0;
     c->attempts = c->openingAttempts.exchange(0);
     c->lastError = 0;
@@ -995,6 +1192,7 @@ int Execute(void *object, const std::function<int()> &extract,
     c->outputChanged = false;
     c->terminalError = c->verificationError = 0;
     c->store = c->settings.enabled ? ReadPasswordStore() : PasswordStore();
+    c->BuildCandidates();
     if (!c->settings.enabled && !c->settings.recycle)
         return extract();
     c->plans.clear();
@@ -1084,12 +1282,12 @@ int Execute(void *object, const std::function<int()> &extract,
                 break;
             }
             auto &plan = c->plans[item];
-            if (plan.lastDiskRetry == plan.next) {
+            if (plan.lastDiskRetry == plan.offeredCount) {
                 c->terminalError = ark::PasswordOrData;
                 verified = false;
                 break;
             }
-            plan.lastDiskRetry = plan.next;
+            plan.lastDiskRetry = plan.offeredCount;
             plan.confirmed = -1;
             c->ClearEnginePassword();
             Trace(L"VERIFY_FAILED_ITEM_ONLY index=" + std::to_wstring(index));
@@ -1354,6 +1552,8 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, void *) {
     if (reason == DLL_PROCESS_ATTACH) {
         bzap::ownModule = module;
         DisableThreadLibraryCalls(module);
+    } else if (reason == DLL_PROCESS_DETACH) {
+        bzap::ClearSessionPasswords();
     }
     return TRUE;
 }
