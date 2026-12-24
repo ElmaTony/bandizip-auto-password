@@ -7,9 +7,10 @@ struct InstallResult {
     std::wstring message;
 };
 struct InstallStatus {
-    std::wstring directory, version, installedVersion;
-    bool supported = false, installed = false, backupValid = false, updateAvailable = false;
-    bool newerInstalled = false, canUninstall = false;
+    std::wstring directory, version, installedVersion, engineVersion;
+    std::size_t arkSlots = 0;
+    bool supported = false, exactVerified = false, installed = false, backupValid = false;
+    bool updateAvailable = false, newerInstalled = false, canUninstall = false;
     std::wstring detail;
 };
 InstallStatus GetInstallStatus(const std::wstring &directory);

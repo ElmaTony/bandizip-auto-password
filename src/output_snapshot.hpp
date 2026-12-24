@@ -7,17 +7,20 @@ namespace bzap {
 // Output identities are independent of recycle-bin eligibility.
 inline std::wstring OutputPath(const std::wstring &path) {
     if (path.empty()) return {};
-    wchar_t full[32768];
-    DWORD length = GetFullPathNameW(path.c_str(), 32768, full, nullptr);
-    if (!length || length >= 32768) return {};
-    std::wstring result(full, length);
+    DWORD length = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
+    if (!length || length > 32768) return {};
+    std::wstring buf(length, L'\0');
+    DWORD written = GetFullPathNameW(path.c_str(), length, buf.data(), nullptr);
+    if (!written || written >= length) return {};
+    std::wstring result(buf.data(), written);
+    if (result.compare(0, 4, L"\\\\.\\") == 0) return {};
     if (result.compare(0, 4, L"\\\\?\\") == 0) return result;
     if (result.compare(0, 2, L"\\\\") == 0) return L"\\\\?\\UNC\\" + result.substr(2);
     return L"\\\\?\\" + result;
 }
 inline bool SameOutputPath(const std::wstring &a, const std::wstring &b) {
     auto left = OutputPath(a), right = OutputPath(b);
-    return !left.empty() && !right.empty() && _wcsicmp(left.c_str(), right.c_str()) == 0;
+    return !left.empty() && !right.empty() && PathEquals(left, right);
 }
 // Only prepare an output inside the directory selected for this extraction.
 // A native rename can supply a different path. Let the host handle that path
@@ -102,6 +105,7 @@ inline bool SameOutput(const OutputSnapshot &snapshot) {
 struct OutputOwner {
     OutputSnapshot first;
     bool placeholder = false;
+    std::vector<std::wstring> createdDirectories;
 };
 inline bool ReserveNewOutput(const std::wstring &path, OutputOwner &owner) {
     // Reserve identity BEFORE the decoder writes, never adopt an unknown file
@@ -118,45 +122,123 @@ inline bool ReserveNewOutput(const std::wstring &path, OutputOwner &owner) {
     }
     CloseHandle(file);
     if (!valid) return false;
-    owner = {std::move(first), true};
+    auto dirs = std::move(owner.createdDirectories);
+    owner = {std::move(first), true, std::move(dirs)};
     return true;
 }
-inline bool ReserveOutput(const std::wstring &path, OutputOwner &owner) {
+inline bool ReserveOutput(const std::wstring &path, OutputOwner &owner, const std::wstring &outputRoot = {}) {
+    owner.createdDirectories.clear();
     OutputSnapshot first;
     if (CaptureOutput(path, first)) {
         if (first.existed) {
-            owner = {std::move(first), false};
+            owner = {std::move(first), false, {}};
             return true;
         }
     } else {
         if (GetLastError() != ERROR_PATH_NOT_FOUND)
             return false;
-        auto parent = OutputPath(Directory(path));
+        auto parentDir = Directory(path);
+        auto parent = OutputPath(parentDir);
         if (parent.empty())
             return false;
-        std::error_code error;
-        std::filesystem::create_directories(parent, error);
-        if (error)
-            return false;
+        if (!outputRoot.empty() && WithinOutputRoot(outputRoot, parentDir)) {
+            auto normRoot = OutputPath(outputRoot);
+            auto isDriveOrShareRoot = [](const std::wstring &p) {
+                if (p.size() == 7 && p.compare(0, 4, L"\\\\?\\") == 0 && p[5] == L':' && p[6] == L'\\')
+                    return true;
+                if (p.size() > 8 && p.compare(0, 8, L"\\\\?\\UNC\\") == 0) {
+                    auto slash1 = p.find(L'\\', 8);
+                    if (slash1 == std::wstring::npos)
+                        return true;
+                    auto slash2 = p.find(L'\\', slash1 + 1);
+                    return slash2 == std::wstring::npos || slash2 == p.size() - 1;
+                }
+                return false;
+            };
+            while (!normRoot.empty() && !isDriveOrShareRoot(normRoot) &&
+                   (normRoot.back() == L'\\' || normRoot.back() == L'/'))
+                normRoot.pop_back();
+            DWORD rootAttrs = GetFileAttributesW(normRoot.c_str());
+            if (rootAttrs == INVALID_FILE_ATTRIBUTES) {
+                if (!EnsureDirectory(normRoot))
+                    return false;
+                rootAttrs = GetFileAttributesW(normRoot.c_str());
+            }
+            if (rootAttrs == INVALID_FILE_ATTRIBUTES || !(rootAttrs & FILE_ATTRIBUTE_DIRECTORY))
+                return false;
+            std::vector<std::wstring> pending;
+            std::wstring cur = parent;
+            while (cur.size() > normRoot.size()) {
+                DWORD attrs = GetFileAttributesW(cur.c_str());
+                if (attrs != INVALID_FILE_ATTRIBUTES) {
+                    if (!(attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & FILE_ATTRIBUTE_REPARSE_POINT))
+                        return false;
+                    break;
+                }
+                pending.push_back(cur);
+                auto up = Directory(cur);
+                if (up.empty() || up.size() >= cur.size())
+                    break;
+                cur = up;
+            }
+            for (auto it = pending.rbegin(); it != pending.rend(); ++it) {
+                if (CreateDirectoryW(it->c_str(), nullptr)) {
+                    owner.createdDirectories.push_back(*it);
+                } else {
+                    bool okExisting = false;
+                    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+                        DWORD existingAttrs = GetFileAttributesW(it->c_str());
+                        okExisting = existingAttrs != INVALID_FILE_ATTRIBUTES &&
+                                     (existingAttrs & FILE_ATTRIBUTE_DIRECTORY) &&
+                                     !(existingAttrs & FILE_ATTRIBUTE_REPARSE_POINT);
+                    }
+                    if (!okExisting) {
+                        for (auto clean = owner.createdDirectories.rbegin();
+                             clean != owner.createdDirectories.rend(); ++clean)
+                            RemoveDirectoryW(clean->c_str());
+                        owner.createdDirectories.clear();
+                        return false;
+                    }
+                }
+            }
+        } else {
+            std::error_code error;
+            std::filesystem::create_directories(parent, error);
+            if (error)
+                return false;
+        }
     }
-    return ReserveNewOutput(path, owner);
+    if (!ReserveNewOutput(path, owner)) {
+        for (auto clean = owner.createdDirectories.rbegin(); clean != owner.createdDirectories.rend(); ++clean)
+            RemoveDirectoryW(clean->c_str());
+        owner.createdDirectories.clear();
+        return false;
+    }
+    return true;
 }
 inline bool CaptureFailedOutput(const OutputOwner &owner, const std::wstring &path,
                                 OutputSnapshot &snapshot) {
     return SameOutputPath(owner.first.path, path) && CaptureOutput(path, snapshot) &&
            (!snapshot.existed || SameOutputIdentity(owner.first, snapshot));
 }
-inline void RemoveEmptyReservation(const OutputOwner &owner) {
+inline void RemoveEmptyPlaceholderFile(const OutputOwner &owner) {
     if (!owner.placeholder) return;
     HANDLE file = CreateFileW(OutputPath(owner.first.path).c_str(), DELETE | FILE_READ_ATTRIBUTES, 0, nullptr,
                               OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return;
-    OutputSnapshot current{owner.first.path, {}, true};
-    if (OutputInformation(file, current.identity) && SameOutputIdentity(owner.first, current) &&
-        !current.identity.nFileSizeHigh && !current.identity.nFileSizeLow) {
-        FILE_DISPOSITION_INFO remove{TRUE};
-        SetFileInformationByHandle(file, FileDispositionInfo, &remove, sizeof(remove));
+    if (file != INVALID_HANDLE_VALUE) {
+        OutputSnapshot current{owner.first.path, {}, true};
+        if (OutputInformation(file, current.identity) && SameOutputIdentity(owner.first, current) &&
+            !current.identity.nFileSizeHigh && !current.identity.nFileSizeLow) {
+            FILE_DISPOSITION_INFO remove{TRUE};
+            SetFileInformationByHandle(file, FileDispositionInfo, &remove, sizeof(remove));
+        }
+        CloseHandle(file);
     }
-    CloseHandle(file);
+}
+inline void RemoveEmptyReservation(const OutputOwner &owner) {
+    if (!owner.placeholder) return;
+    RemoveEmptyPlaceholderFile(owner);
+    for (auto it = owner.createdDirectories.rbegin(); it != owner.createdDirectories.rend(); ++it)
+        RemoveDirectoryW(it->c_str());
 }
 } // namespace bzap

@@ -2,6 +2,7 @@
 #include "ark_abi.hpp"
 #include <cstddef>
 #include <string>
+#include <windows.h>
 namespace bzap {
 struct Result {
     std::wstring archive;
@@ -15,5 +16,5 @@ void RecordResult(const Result &result, bool notify);
 void OperationStarted();
 void OperationFinished();
 void FinishNotifications();
-void ShowRecords();
+void ShowRecords(HWND owner = nullptr);
 } // namespace bzap

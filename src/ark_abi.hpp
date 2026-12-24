@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <windows.h>
 
-// Interoperability declarations for the explicitly supported x64 Ark build.
+// Interoperability declarations for x64 Ark builds (7.x+).
 // No commercial Ark SDK source is included or needed for this project.
 namespace bzap::ark {
 using Object = void;
@@ -38,11 +38,11 @@ struct Output {
     virtual std::int64_t WINAPI SetPos(std::int64_t) = 0;
     virtual const wchar_t *WINAPI GetFilePathName() const = 0;
 };
-// This Bandizip build extends the 59-slot public interface to 82 slots.
-// Preserve all private slots unchanged, as well as the preceding RTTI pointer.
-// The exact backend SHA256 gate is essential for this layout.
-inline constexpr std::size_t Slots = 82;
-inline constexpr unsigned LibraryVersion = 0x20250923;
+// Preserve all private slots beyond the 59-slot public interface as well as the
+// preceding RTTI pointer. Actual slot counts are measured dynamically per build.
+inline constexpr std::size_t MinPublicSlots = 59;
+inline constexpr std::size_t MaxSupportedSlots = 256;
+inline constexpr std::size_t DefaultFileItemAttribOffset = 44;
 inline constexpr Error Ok = 0, CannotOpen = 0xa0000001, Canceled = 0xa0000017, CrcError = 0xa0000018,
                        PasswordMissing = 0xa0000020, PasswordWrong = 0xa0000021, UserSkip = 0xa0000059,
                        PasswordOrData = 0xa0000060;

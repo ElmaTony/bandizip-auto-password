@@ -18,7 +18,7 @@ static uint32_t Crc(const char *data, size_t size) {
     for (size_t i = 0; i < size; i++) {
         crc ^= (unsigned char)data[i];
         for (int b = 0; b < 8; b++)
-            crc = (crc >> 1) ^ (0xedb88320u & -(int)(crc & 1));
+            crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
     }
     return ~crc;
 }
@@ -112,6 +112,7 @@ PasswordStore DecodePasswordStore(const std::wstring &encoded) {
     }
     size_t start = 0;
     bool header = false;
+    out.passwords.reserve(32);
     while (start < end) {
         size_t lineEnd = start;
         while (lineEnd < end && plain.bytes[lineEnd] != '\n')
@@ -164,16 +165,24 @@ PasswordStore ReadPasswordStore() {
         result.status = StoreStatus::ReadError;
         return result;
     }
-    std::wstring text(size / 2 + 1, L'\0');
-    code = RegGetValueW(HKEY_CURRENT_USER, L"Software\\Bandizip\\passman", L"data",
-                        RRF_RT_REG_SZ | RRF_NOEXPAND, nullptr, text.data(), &size);
-    if (code != ERROR_SUCCESS) {
-        result.status = StoreStatus::ReadError;
-        return result;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        std::wstring text(size / sizeof(wchar_t) + 1, L'\0');
+        DWORD actual = (DWORD)(text.size() * sizeof(wchar_t));
+        code = RegGetValueW(HKEY_CURRENT_USER, L"Software\\Bandizip\\passman", L"data",
+                            RRF_RT_REG_SZ | RRF_NOEXPAND, nullptr, text.data(), &actual);
+        if (code == ERROR_SUCCESS) {
+            text.resize(wcsnlen(text.data(), text.size()));
+            result = DecodePasswordStore(text);
+            SecureZeroMemory(text.data(), text.size() * sizeof(wchar_t));
+            return result;
+        }
+        if (!text.empty())
+            SecureZeroMemory(text.data(), text.size() * sizeof(wchar_t));
+        if (code != ERROR_MORE_DATA || actual > 2 * 1024 * 1024 || (actual % sizeof(wchar_t)) != 0)
+            break;
+        size = actual;
     }
-    text.resize(wcsnlen(text.data(), text.size()));
-    result = DecodePasswordStore(text);
-    SecureZeroMemory(text.data(), text.size() * sizeof(wchar_t));
+    result.status = StoreStatus::ReadError;
     return result;
 }
 const wchar_t *StoreDescription(StoreStatus s) {

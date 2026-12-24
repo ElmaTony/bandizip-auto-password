@@ -1,9 +1,23 @@
 // Exercise the real proxy state machine with a fake backend. No Ark DLL is
 // loaded and the real password registry is never read, including in CI.
+#include "password_dialog.hpp"
 #include "password_store.hpp"
-namespace bzap { PasswordStore ReadTestStore(); }
+namespace bzap {
+PasswordStore ReadTestStore();
+PromptRequest lastPromptRequest;
+int promptCalls = 0;
+PromptResponse InterceptPromptForPassword(const PromptRequest &request) {
+    ++promptCalls;
+    lastPromptRequest = request;
+    return PromptForPassword(request);
+}
+}
 #define ReadPasswordStore ReadTestStore
+#define PromptForPassword InterceptPromptForPassword
+#define BZAP_CORE_TESTS
 #include "../src/proxy.cpp"
+#undef BZAP_CORE_TESTS
+#undef PromptForPassword
 #undef ReadPasswordStore
 #include "viewport.hpp"
 #include <cstdio>
@@ -31,9 +45,14 @@ int WINAPI Count(void *) { return itemCount; }
 int WINAPI SelectedCount(void *) { return selectedCount; }
 std::vector<int> nativeSelection;
 int rejectedIndex = -1;
+bool dedupSelection = false;
+int clearPasswordCalls = 0;
 int WINAPI AddIndex(void *, int index) {
     if (index == rejectedIndex)
         return FALSE;
+    if (dedupSelection &&
+        std::find(nativeSelection.begin(), nativeSelection.end(), index) != nativeSelection.end())
+        return TRUE;
     nativeSelection.push_back(index);
     selectedCount = (int)nativeSelection.size();
     return TRUE;
@@ -43,9 +62,17 @@ int WINAPI ExtractSelected(void *, const wchar_t *, const wchar_t *) {
     return nativeSelection == std::vector<int>{1};
 }
 int WINAPI Encrypted(void *) { return TRUE; }
-ark::Error WINAPI Error(void *) { return ark::CrcError; }
+ark::Error mockRawError = ark::CrcError;
+ark::Error WINAPI Error(void *) { return mockRawError; }
 const ark::FileItem *WINAPI Item(void *, int index) { return (const ark::FileItem *)items[index]; }
-void WINAPI SetPassword(void *, const wchar_t *) {}
+void WINAPI SetPassword(void *, const wchar_t *pw) {
+    if (!pw)
+        ++clearPasswordCalls;
+}
+int WINAPI ArchiveStyle(void *) { return 0; }
+size_t WINAPI SourceCount(void *) { return 0; }
+const wchar_t *WINAPI SourcePath(void *, size_t) { return nullptr; }
+void WINAPI CloseArchive(void *) {}
 int WINAPI VerifyOne(void *, int, ark::Output *) { if (duringVerify) duringVerify(); return TRUE; }
 bool WriteOutput(const std::wstring &path, const char *text) {
     HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
@@ -87,6 +114,7 @@ int wmain() {
                                     (verify ? "1\n" : "0\n")), "write dummy settings");
     };
     void *table[82]{};
+    table[6] = (void *)&CloseArchive;
     table[11] = (void *)&SetPassword; table[13] = (void *)&Count;
     table[14] = (void *)&Item; table[17] = (void *)&Encrypted;
     table[25] = (void *)&VerifyOne; table[36] = (void *)&Error;
@@ -94,6 +122,9 @@ int wmain() {
     table[29] = (void *)&AddIndex;
     table[30] = (void *)&ClearIndices;
     table[33] = (void *)&ExtractSelected;
+    table[48] = (void *)&ArchiveStyle;
+    table[49] = (void *)&SourceCount;
+    table[50] = (void *)&SourcePath;
     auto object = table;
     auto c = std::make_shared<Context>(); c->object = &object; c->original = table;
     c->path = L"synthetic-core.zip"; contexts[&object] = c;
@@ -110,7 +141,7 @@ int wmain() {
     auto execute = [&](const std::function<int()> &extract, const std::function<int(ark::Output *)> &verify,
                        bool disk = false, bool selected = false,
                        const std::function<int(const std::vector<int> &)> &resume = {}) {
-        return Execute(&object, extract, verify, disk, selected, resume, directory.c_str());
+        return Execute(c, &object, extract, verify, disk, selected, resume, directory.c_str());
     };
     auto verified = [](ark::Output *) { return TRUE; };
     int extracted = 0, resumed = 0;
@@ -416,6 +447,643 @@ int wmain() {
         if (ReadFileBytes(Join(directory, L"history.jsonl"), hb))
             historyAfter = std::count(hb.begin(), hb.end(), '\n');
         Check(historyAfter == historyBefore, "non-password data error with zero attempts is not reported");
+    }
+
+    // BUG-2 regression: even when saved password store is Ready (non-empty),
+    // a plain damaged archive with 0 password attempts must not be recorded.
+    c->Reset(L"corrupt-plain-ready-store.zip", false);
+    Check(c->store.status == StoreStatus::Ready && !c->store.passwords.empty(), "store is ready");
+    events.OnError(ark::CrcError, Item(nullptr, 0), 0, stopFlag);
+    events.CompleteFile(nullptr, ark::CrcError);
+    c->Record(false, false);
+    {
+        std::vector<unsigned char> hb;
+        size_t historyAfter = 0;
+        if (ReadFileBytes(Join(directory, L"history.jsonl"), hb))
+            historyAfter = std::count(hb.begin(), hb.end(), '\n');
+        Check(historyAfter == historyBefore,
+              "non-password data error with ready store and zero attempts is not reported");
+    }
+
+    // BUG-1B & BUG-6 regression: null destination safety + checking skipRemaining while submitting password
+    ResetSessionStateForTests();
+    SetEnvironmentVariableW(L"BZAP_NO_UI", nullptr);
+    SetEnvironmentVariableW(L"BZAP_TEST_MANUAL_PASSWORDS", L"#SUBMIT_SKIP_ALL:submit-and-mute");
+    SetEnvironmentVariableW(L"BZAP_TEST_PROMPT_UI", nullptr);
+    {
+        c->Reset(L"null-dest.zip", false);
+        int answer = -1;
+        events.AskPassword(Item(nullptr, 0), 0, answer, nullptr);
+        Check(answer == 1, "AskPassword handles null destination safely");
+
+        c->Reset(L"submit-skip-all.zip", false);
+        c->store.Clear();
+        c->store.status = StoreStatus::Empty;
+        c->BuildCandidates();
+        start(0);
+        StringSink sink;
+        int answer2 = -1;
+        events.AskPassword(Item(nullptr, 0), 0, answer2, &sink);
+        Check(answer2 == 0 && sink.value == L"submit-and-mute" && skipRemainingPrompts.load(),
+              "checking skipRemaining while submitting manual password suppresses later prompts");
+        events.CompleteFile(nullptr, 0);
+    }
+
+    // Empty saved password store with interactive prompt enabled allows manual input & session reuse
+    ResetSessionStateForTests();
+    SetEnvironmentVariableW(L"BZAP_TEST_PROMPT_UI", nullptr);
+    SetEnvironmentVariableW(L"BZAP_TEST_MANUAL_PASSWORDS", L"empty-store-secret");
+    c->Reset(L"empty-store.zip", false);
+    c->store.Clear();
+    c->store.status = StoreStatus::Empty;
+    c->BuildCandidates();
+    Check(c->CanMatch() && c->CanInteractivePrompt(), "empty store allows manual prompt");
+    {
+        start(0);
+        StringSink sink;
+        int answer = -1;
+        events.AskPassword(Item(nullptr, 0), 0, answer, &sink);
+        Check(answer == 0 && sink.value == L"empty-store-secret",
+              "empty store accepts manual password");
+        events.CompleteFile(nullptr, 0);
+        Check(!SnapshotSessionPasswords().empty() && SnapshotSessionPasswords()[0] == L"empty-store-secret",
+              "manual password remembered in session even from empty store");
+    }
+
+    // Preferred password from header open is tried first during extraction
+    ResetSessionStateForTests();
+    c->Reset(L"header-preferred.7z", false);
+    c->preferredPassword = L"dummy-second";
+    c->BuildCandidates();
+    Check(c->candidates.size() >= 2 && c->candidates[0].password == L"dummy-second",
+          "preferred password from archive open is prioritized first");
+
+    // currentItems cleared on Reset() so stale pointer never leaks across archives
+    currentItems[c.get()] = Item(nullptr, 0);
+    c->Reset(L"next-archive.zip", false);
+    Check(currentItems.find(c.get()) == currentItems.end(), "Reset clears thread-local current item");
+
+    // Dynamic vtable size support (e.g., 90 slots in newer Bandizip builds)
+    {
+        void *dynTable[91]{}; // [0]=RTTI, [1..90]=slots
+        auto dummySlot = +[]() -> int { return 777; };
+        dynTable[0] = (void *)(uintptr_t)0x12345678;
+        for (int i = 1; i <= 90; ++i)
+            dynTable[i] = (void *)dummySlot;
+        dynTable[1 + 11] = (void *)&SetPassword;
+        dynTable[1 + 13] = (void *)&Count;
+        dynTable[1 + 14] = (void *)&Item;
+        dynTable[1 + 17] = (void *)&Encrypted;
+        dynTable[1 + 25] = (void *)&VerifyOne;
+        dynTable[1 + 31] = (void *)&SelectedCount;
+        dynTable[1 + 29] = (void *)&AddIndex;
+        dynTable[1 + 30] = (void *)&ClearIndices;
+        dynTable[1 + 33] = (void *)&ExtractSelected;
+        dynTable[1 + 35] = (void *)+[](void *, ark::Events *) -> int { return TRUE; };
+        dynTable[1 + 36] = (void *)&Error;
+        void *dynObj = dynTable + 1;
+        ArkAbiInfo bigAbi;
+        bigAbi.valid = true;
+        bigAbi.slotCount = 90;
+        bigAbi.fileItemAttribOffset = 44;
+        Check(AttachContext(&dynObj, bigAbi, true), "attach 90-slot vtable");
+        auto dc = Find(&dynObj);
+        Check(dc && dc->storage.size() == 91 && dc->storage[0] == dynTable[0] &&
+                  dc->storage[1 + 89] == (void *)dummySlot,
+              "dynamic 90-slot vtable preserves RTTI and private slots > 82");
+        contexts.erase(&dynObj);
+    }
+
+    // Regression: implicit cached password collision (AskPassword never called for item 1) retries via Verify
+    ResetSessionStateForTests();
+    SetEnvironmentVariableW(L"BZAP_NO_UI", L"1");
+    c->Reset(L"implicit-cache-collision.zip", false);
+    c->store = ReadTestStore();
+    c->BuildCandidates();
+    configure(false);
+    {
+        int verifyRound = 0;
+        duringVerify = [&] {
+            ++verifyRound;
+            start(1);
+            StringSink sink;
+            int answer = -1;
+            events.AskPassword(Item(nullptr, 1), 0, answer, &sink);
+            if (verifyRound == 1) {
+                Check(answer == 0 && sink.value == L"dummy-first",
+                      "implicit cache retry starts from first candidate");
+                int stopFlag2 = 0;
+                events.OnError(ark::CrcError, Item(nullptr, 1), 0, stopFlag2);
+                events.CompleteFile(nullptr, ark::CrcError);
+            } else {
+                Check(answer == 0 && sink.value == L"dummy-second",
+                      "implicit cache retry advances to second candidate");
+                events.CompleteFile(nullptr, 0);
+            }
+        };
+        result = execute(
+            [&] {
+                start(0);
+                StringSink sink0;
+                int ans0 = -1;
+                events.AskPassword(Item(nullptr, 0), 0, ans0, &sink0);
+                WriteOutput(output, "item0 ok");
+                events.CompleteFile(nullptr, 0);
+
+                // Item 1 fails due to implicit cached-password collision without calling AskPassword
+                start(1);
+                WriteOutput(output, "implicit partial");
+                int stopFlag2 = 0;
+                events.OnError(ark::CrcError, Item(nullptr, 1), 0, stopFlag2);
+                events.CompleteFile(nullptr, ark::CrcError);
+                return FALSE;
+            },
+            verified, true, false,
+            [&](const std::vector<int> &indices) {
+                Check(indices == std::vector<int>{1} && !start(1), "implicit collision resumes item 1");
+                StringSink sink1;
+                int ans1 = -1;
+                events.AskPassword(Item(nullptr, 1), 0, ans1, &sink1);
+                Check(ans1 == 0 && sink1.value == L"dummy-second",
+                      "resumed item 1 uses confirmed second password");
+                WriteOutput(output, "implicit collision fixed");
+                events.CompleteFile(nullptr, 0);
+                return TRUE;
+            });
+        duringVerify = {};
+        Check(result && verifyRound == 2 && OutputEquals(output, "implicit collision fixed"),
+              "implicit cached password collision recovers cleanly");
+        DeleteFileW(output.c_str());
+    }
+
+    // Regression: unencrypted damaged item after prior attempts must not loop or set exhausted
+    ResetSessionStateForTests();
+    c->Reset(L"unencrypted-damaged-item.zip", false);
+    c->store = ReadTestStore();
+    c->BuildCandidates();
+    {
+        int unencVerifyCalls = 0;
+        duringVerify = [&] {
+            ++unencVerifyCalls;
+            int stopFlag2 = 0;
+            events.OnError(ark::CrcError, Item(nullptr, 1), 0, stopFlag2);
+            events.CompleteFile(nullptr, ark::CrcError);
+        };
+        result = execute(
+            [&] {
+                start(0);
+                StringSink sink0;
+                int ans0 = -1;
+                events.AskPassword(Item(nullptr, 0), 0, ans0, &sink0);
+                events.CompleteFile(nullptr, 0);
+
+                start(1);
+                WriteOutput(output, "damaged plain item");
+                int stopFlag2 = 0;
+                events.OnError(ark::CrcError, Item(nullptr, 1), 0, stopFlag2);
+                events.CompleteFile(nullptr, ark::CrcError);
+                return FALSE;
+            },
+            verified, true, false, [&](const std::vector<int> &) { return FALSE; });
+        duringVerify = {};
+        Check(!result && unencVerifyCalls == 1 && !c->exhausted && c->hadDataError &&
+                  ErrorHook(&object) == ark::CrcError,
+              "damaged item without AskPassword stops after single check without marking exhausted");
+        DeleteFileW(output.c_str());
+    }
+
+    // Regression: PromptRequest uses per-item offeredCount and passes crcAmbiguous on data errors
+    ResetSessionStateForTests();
+    SetEnvironmentVariableW(L"BZAP_NO_UI", nullptr);
+    SetEnvironmentVariableW(L"BZAP_TEST_PROMPT_UI", nullptr);
+    SetEnvironmentVariableW(L"BZAP_TEST_MANUAL_PASSWORDS", L"manual-for-item1");
+    c->Reset(L"prompt-request-fields.zip", false);
+    c->store = ReadTestStore();
+    c->BuildCandidates();
+    lastPromptRequest = {};
+    result = execute(
+        [&] {
+            start(0);
+            StringSink sink0;
+            int ans0 = -1;
+            events.AskPassword(Item(nullptr, 0), 0, ans0, &sink0);
+            events.AskPassword(Item(nullptr, 0), 1, ans0, &sink0);
+            events.CompleteFile(nullptr, 0);
+
+            int stopFlag2 = 0;
+            events.OnError(ark::CrcError, nullptr, 1, stopFlag2);
+
+            start(1);
+            StringSink sink1;
+            int ans1 = -1;
+            for (int pass = 0; pass < 3; ++pass)
+                events.AskPassword(Item(nullptr, 1), pass == 0 ? 0 : 1, ans1, &sink1);
+            Check(ans1 == 0 && sink1.value == L"manual-for-item1", "manual prompt succeeds on item 1");
+            WriteOutput(output, "per-item tried ok");
+            events.CompleteFile(nullptr, 0);
+            return TRUE;
+        },
+        verified);
+    Check(result && lastPromptRequest.triedCount == 2 && !lastPromptRequest.retryAfterFailure &&
+              lastPromptRequest.crcAmbiguous,
+          "PromptRequest reports per-item triedCount and propagates hadDataError to crcAmbiguous");
+    DeleteFileW(output.c_str());
+
+    // Regression: non-blocking ClearSessionPasswords skips safely if lock is held and clears once released
+    ResetSessionStateForTests();
+    RememberManualPassword(L"lock-held-secret");
+    {
+        std::unique_lock<std::mutex> lock(sessionPasswordMutex);
+        ClearSessionPasswords(true);
+    }
+    Check(SnapshotSessionPasswords() == std::vector<std::wstring>{L"lock-held-secret"},
+          "non-blocking session password clear does not deadlock or corrupt when locked");
+    ClearSessionPasswords(true);
+    Check(SnapshotSessionPasswords().empty(),
+          "non-blocking session password clear zeros passwords when lock is free");
+
+    // Regression 1: single-pass mode last-candidate ZIP collision with no prompt marks exhausted,
+    // sets hadDataError, and suppresses native OnError callback
+    {
+        struct CountingEvents : NativeEvents {
+            int errorCalls = 0;
+            void WINAPI OnError(ark::Error, const ark::FileItem *, int, int &) override { ++errorCalls; }
+        } counting;
+        EventProxy guardedProxy(c.get(), &counting);
+        ResetSessionStateForTests();
+        SetEnvironmentVariableW(L"BZAP_NO_UI", L"1");
+        c->Reset(L"single-pass-last-collision.zip", false);
+        c->store = ReadTestStore();
+        c->BuildCandidates();
+        configure(false);
+        result = execute(
+            [&] {
+                int stopFlag2 = 0, allFlag = 0;
+                guardedProxy.StartFile(Item(nullptr, 0), stopFlag2, allFlag, 0, output.c_str(), nullptr);
+                StringSink sink0;
+                for (int pass = 0; pass < 2; ++pass) {
+                    int ans = -1;
+                    guardedProxy.AskPassword(Item(nullptr, 0), pass == 0 ? 0 : 1, ans, &sink0);
+                    Check(ans == 0, "saved candidate offered");
+                }
+                WriteOutput(output, "partial-last");
+                int errStop = 0;
+                guardedProxy.OnError(ark::CrcError, Item(nullptr, 0), 0, errStop);
+                Check(errStop == TRUE && counting.errorCalls == 0,
+                      "last-candidate collision suppresses native OnError when unpromptable");
+                guardedProxy.CompleteFile(nullptr, ark::CrcError);
+                return FALSE;
+            },
+            verified, false, false);
+        Check(!result && c->exhausted && c->hadDataError && ErrorHook(&object) == ark::PasswordOrData &&
+                  counting.errorCalls == 0,
+              "single-pass last-candidate collision sets exhausted and PasswordOrData");
+        DeleteFileW(output.c_str());
+    }
+
+    // Regression 2: checking skipRemaining + submitting wrong manual password on collision suppresses native OnError
+    {
+        struct CountingEvents : NativeEvents {
+            int errorCalls = 0;
+            void WINAPI OnError(ark::Error, const ark::FileItem *, int, int &) override { ++errorCalls; }
+        } counting;
+        EventProxy guardedProxy(c.get(), &counting);
+        ResetSessionStateForTests();
+        SetEnvironmentVariableW(L"BZAP_NO_UI", nullptr);
+        SetEnvironmentVariableW(L"BZAP_TEST_PROMPT_UI", nullptr);
+        SetEnvironmentVariableW(L"BZAP_TEST_MANUAL_PASSWORDS", L"#SUBMIT_SKIP_ALL:wrong-manual-muted");
+        c->Reset(L"submit-skip-collision.zip", false);
+        configure(false);
+        result = execute(
+            [&] {
+                int stopFlag2 = 0, allFlag = 0;
+                guardedProxy.StartFile(Item(nullptr, 0), stopFlag2, allFlag, 0, output.c_str(), nullptr);
+                StringSink sink0;
+                for (int pass = 0; pass < 3; ++pass) {
+                    int ans = -1;
+                    guardedProxy.AskPassword(Item(nullptr, 0), pass == 0 ? 0 : 1, ans, &sink0);
+                    Check(ans == 0, "candidate offered before submit-skip-all");
+                }
+                Check(sink0.value == L"wrong-manual-muted" && skipRemainingPrompts.load(),
+                      "submit-skip-all offered");
+                WriteOutput(output, "partial-muted");
+                int errStop = 0;
+                guardedProxy.OnError(ark::CrcError, Item(nullptr, 0), 0, errStop);
+                Check(errStop == TRUE && counting.errorCalls == 0,
+                      "muted manual collision suppresses native OnError");
+                guardedProxy.CompleteFile(nullptr, ark::CrcError);
+                return FALSE;
+            },
+            verified, false, false);
+        Check(!result && c->exhausted && c->hadDataError && ErrorHook(&object) == ark::PasswordOrData &&
+                  counting.errorCalls == 0,
+              "muted wrong manual collision sets exhausted and PasswordOrData");
+        DeleteFileW(output.c_str());
+    }
+
+    // Regression 3: FullPreflight=1 implicit cached password collision clears engine password on rerun
+    ResetSessionStateForTests();
+    SetEnvironmentVariableW(L"BZAP_NO_UI", L"1");
+    c->Reset(L"preflight-implicit-cache.zip", false);
+    c->store = ReadTestStore();
+    c->BuildCandidates();
+    configure(true);
+    {
+        int preflightRound = 0;
+        clearPasswordCalls = 0;
+        result = execute(
+            [&] { return TRUE; },
+            [&](ark::Output *) {
+                ++preflightRound;
+                if (preflightRound == 1) {
+                    start(0);
+                    StringSink sink0;
+                    int ans0 = -1;
+                    events.AskPassword(Item(nullptr, 0), 0, ans0, &sink0);
+                    events.CompleteFile(nullptr, 0);
+
+                    start(1);
+                    int errStop = 0;
+                    events.OnError(ark::CrcError, Item(nullptr, 1), 0, errStop);
+                    events.CompleteFile(nullptr, ark::CrcError);
+                    return FALSE;
+                }
+                int beforeClear = clearPasswordCalls;
+                start(1);
+                Check(clearPasswordCalls > beforeClear,
+                      "preflight StartFile clears implicit engine cache before retrying item 1");
+                StringSink sink1;
+                int ans1 = -1;
+                events.AskPassword(Item(nullptr, 1), 0, ans1, &sink1);
+                Check(ans1 == 0 && sink1.value == L"dummy-first",
+                      "preflight retry offers candidate after clearing engine password");
+                events.CompleteFile(nullptr, 0);
+                return TRUE;
+            });
+        Check(result && preflightRound == 2, "FullPreflight implicit cached password collision recovers");
+    }
+    configure(false);
+
+    // Regression 4: CompleteFile reporting CrcError directly sets hadDataError and zeros pending manual password
+    ResetSessionStateForTests();
+    SetEnvironmentVariableW(L"BZAP_NO_UI", nullptr);
+    SetEnvironmentVariableW(L"BZAP_TEST_PROMPT_UI", nullptr);
+    SetEnvironmentVariableW(L"BZAP_TEST_MANUAL_PASSWORDS", L"secret-to-zero");
+    c->Reset(L"direct-complete-crc.zip", false);
+    result = execute(
+        [&] {
+            start(0);
+            StringSink sink0;
+            int ans0 = -1;
+            for (int pass = 0; pass < 3; ++pass)
+                events.AskPassword(Item(nullptr, 0), pass == 0 ? 0 : 1, ans0, &sink0);
+            Check(ans0 == 0 && sink0.value == L"secret-to-zero", "manual password returned");
+            events.CompleteFile(nullptr, ark::CrcError);
+            return FALSE;
+        },
+        verified);
+    Check(!result && c->hadDataError && c->plans[Item(nullptr, 0)].pendingManualPassword.empty(),
+          "CompleteFile CrcError sets hadDataError and clears pending manual password");
+
+    // Regression 5: OpenWithRetry adopts manual password offered via AskPassword during firstOpen()
+    ResetSessionStateForTests();
+    SetEnvironmentVariableW(L"BZAP_NO_UI", nullptr);
+    SetEnvironmentVariableW(L"BZAP_TEST_PROMPT_UI", nullptr);
+    SetEnvironmentVariableW(L"BZAP_TEST_MANUAL_PASSWORDS", L"open-callback-manual");
+    {
+        auto openRes = OpenWithRetry(
+            c, L"open-callback.7z",
+            [&] {
+                c->store.Clear();
+                c->store.status = StoreStatus::Empty;
+                c->BuildCandidates();
+                StringSink sinkOpen;
+                int ansOpen = -1;
+                events.AskPassword(nullptr, 0, ansOpen, &sinkOpen);
+                return ansOpen == 0 && sinkOpen.value == L"open-callback-manual" ? TRUE : FALSE;
+            },
+            [](const wchar_t *) { return FALSE; });
+        Check(openRes == TRUE && c->preferredPassword == L"open-callback-manual" &&
+                  SnapshotSessionPasswords() == std::vector<std::wstring>{L"open-callback-manual"},
+              "OpenWithRetry adopts manual password confirmed during firstOpen callback");
+    }
+
+    // Regression 6: two-phase cleanup removes shared newly created subdirectories across multiple failed items
+    ResetSessionStateForTests();
+    SetEnvironmentVariableW(L"BZAP_NO_UI", L"1");
+    c->Reset(L"shared-dirs-fail.zip", false);
+    c->store = ReadTestStore();
+    c->BuildCandidates();
+    configure(false);
+    {
+        auto sharedOutA = Join(directory, L"sub1\\sub2\\a.txt");
+        auto sharedOutB = Join(directory, L"sub1\\b.txt");
+        int stopA = 0, allA = 0, stopB = 0, allB = 0;
+        result = execute(
+            [&] {
+                events.StartFile(Item(nullptr, 0), stopA, allA, 0, sharedOutA.c_str(), nullptr);
+                Check(Exists(Join(directory, L"sub1\\sub2")) && Exists(sharedOutA),
+                      "shared nested directory and first placeholder created before failure");
+                events.CompleteFile(nullptr, ark::PasswordWrong);
+                events.StartFile(Item(nullptr, 1), stopB, allB, 1, sharedOutB.c_str(), nullptr);
+                Check(Exists(sharedOutB), "second placeholder created in shared parent directory");
+                events.CompleteFile(nullptr, ark::PasswordWrong);
+                return FALSE;
+            },
+            verified, true, false, [&](const std::vector<int> &) { return FALSE; });
+        Check(!result && !Exists(Join(directory, L"sub1\\sub2")) && !Exists(Join(directory, L"sub1")),
+              "two-phase cleanup removes shared newly created subdirectories after multiple failures");
+    }
+
+    // Regression 7: AddSelectionHook ignores duplicate index when engine deduplicates selection count
+    {
+        ClearIndices(nullptr);
+        c->Reset(L"dedup-selection.zip", false);
+        dedupSelection = true;
+        Check(AddSelectionHook(&object, 1) == TRUE, "first AddSelectionHook succeeds");
+        Check(AddSelectionHook(&object, 1) == TRUE, "duplicate AddSelectionHook passes through");
+        dedupSelection = false;
+        Check(c->selection == std::vector<int>{1} && selectedCount == 1,
+              "AddSelectionHook keeps selection list synchronized with engine deduplicated count");
+        ClearIndices(nullptr);
+        c->selection.clear();
+    }
+
+    // Regression 8: OpenWithRetry suppresses re-entrant AskPassword inside openWide without poisoning session passwords
+    ResetSessionStateForTests();
+    SetEnvironmentVariableW(L"BZAP_NO_UI", nullptr);
+    SetEnvironmentVariableW(L"BZAP_TEST_PROMPT_UI", nullptr);
+    SetEnvironmentVariableW(L"BZAP_TEST_MANUAL_PASSWORDS", L"should-not-prompt");
+    promptCalls = 0;
+    mockRawError = ark::PasswordWrong;
+    {
+        int openWideStep = 0;
+        auto openRes = OpenWithRetry(
+            c, L"reentrant-open.7z",
+            [&] {
+                c->store = ReadTestStore();
+                c->BuildCandidates();
+                return FALSE;
+            },
+            [&](const wchar_t *pw) {
+                ++openWideStep;
+                if (openWideStep == 1) {
+                    Check(std::wstring(pw) == L"dummy-first", "first explicit open uses first candidate");
+                    StringSink reentrantSink;
+                    int reentrantAns = -1;
+                    events.AskPassword(nullptr, 0, reentrantAns, &reentrantSink);
+                    Check(reentrantAns == 1 && reentrantSink.value.empty(),
+                          "re-entrant AskPassword during openWide is suppressed");
+                    return FALSE;
+                }
+                Check(std::wstring(pw) == L"dummy-second", "second explicit open advances to next candidate");
+                return TRUE;
+            });
+        Check(openRes == TRUE && promptCalls == 0 && c->preferredPassword == L"dummy-second" &&
+                  SnapshotSessionPasswords().empty(),
+              "OpenWithRetry explicit open suppression avoids false prompts and session pollution");
+    }
+
+    // Regression 9: OpenWithRetry with skipRemaining stops cleanly without marking exhausted on non-password error
+    ResetSessionStateForTests();
+    SetEnvironmentVariableW(L"BZAP_NO_UI", nullptr);
+    SetEnvironmentVariableW(L"BZAP_TEST_PROMPT_UI", nullptr);
+    SetEnvironmentVariableW(L"BZAP_TEST_MANUAL_PASSWORDS", L"#SUBMIT_SKIP_ALL:manual-non-pw-err");
+    promptCalls = 0;
+    mockRawError = ark::PasswordWrong;
+    {
+        auto openRes = OpenWithRetry(
+            c, L"non-pw-error-open.7z",
+            [&] {
+                c->store.Clear();
+                c->store.status = StoreStatus::Empty;
+                c->BuildCandidates();
+                return FALSE;
+            },
+            [&](const wchar_t *pw) {
+                Check(std::wstring(pw) == L"manual-non-pw-err", "manual password passed to openWide");
+                mockRawError = ark::CannotOpen;
+                return FALSE;
+            });
+        Check(openRes == FALSE && promptCalls == 1 && skipRemainingPrompts.load() &&
+                  !c->exhausted && c->FailureCode() == ark::CannotOpen,
+              "skipRemaining during manual open does not mark exhausted when engine reports non-password error");
+    }
+    mockRawError = ark::CrcError;
+
+    // Regression 10: AskPassword immediately aborts without opening prompt when context is already canceled
+    ResetSessionStateForTests();
+    SetEnvironmentVariableW(L"BZAP_NO_UI", nullptr);
+    SetEnvironmentVariableW(L"BZAP_TEST_PROMPT_UI", nullptr);
+    SetEnvironmentVariableW(L"BZAP_TEST_MANUAL_PASSWORDS", L"should-not-prompt-after-cancel");
+    promptCalls = 0;
+    {
+        c->Reset(L"canceled-ask-password.zip", false);
+        c->store.Clear();
+        c->store.status = StoreStatus::Empty;
+        c->BuildCandidates();
+        c->canceled = true;
+        StringSink cancelSink;
+        int cancelAns = -1;
+        events.AskPassword(Item(nullptr, 0), 0, cancelAns, &cancelSink);
+        Check(cancelAns == 1 && cancelSink.value.empty() && promptCalls == 0,
+              "AskPassword returns immediately without prompting when context is canceled");
+    }
+
+    // Regression 11: resolved per-item ZIP collision must not pollute crcAmbiguous or outcome of another item
+    ResetSessionStateForTests();
+    SetEnvironmentVariableW(L"BZAP_NO_UI", nullptr);
+    SetEnvironmentVariableW(L"BZAP_TEST_PROMPT_UI", nullptr);
+    SetEnvironmentVariableW(L"BZAP_TEST_MANUAL_PASSWORDS", L"#SKIP");
+    lastPromptRequest = {};
+    c->Reset(L"isolated-collision.zip", false);
+    c->store = ReadTestStore();
+    c->BuildCandidates();
+    configure(false);
+    {
+        result = execute(
+            [&] {
+                start(0);
+                StringSink s0;
+                int a0 = -1;
+                events.AskPassword(Item(nullptr, 0), 0, a0, &s0);
+                int stop0 = 0;
+                events.OnError(ark::CrcError, Item(nullptr, 0), 0, stop0);
+                events.AskPassword(Item(nullptr, 0), 1, a0, &s0);
+                events.CompleteFile(nullptr, 0); // item 0 recovered cleanly!
+
+                start(1);
+                StringSink s1;
+                int a1 = -1;
+                events.AskPassword(Item(nullptr, 1), 0, a1, &s1);
+                events.AskPassword(Item(nullptr, 1), 1, a1, &s1);
+                events.AskPassword(Item(nullptr, 1), 1, a1, &s1); // prompts user and skips
+                return FALSE;
+            },
+            verified);
+        Check(!result && !lastPromptRequest.crcAmbiguous && !c->hadDataError,
+              "recovered collision on item 0 does not pollute crcAmbiguous or hadDataError on item 1");
+    }
+
+    // Regression 12: reusing confirmed password does not double-increment attempts or offeredCount
+    ResetSessionStateForTests();
+    SetEnvironmentVariableW(L"BZAP_NO_UI", L"1");
+    c->Reset(L"reuse-confirmed-count.zip", false);
+    c->store = ReadTestStore();
+    c->BuildCandidates();
+    configure(false);
+    {
+        c->attempts = 0;
+        start(0);
+        StringSink sr;
+        int ar = -1;
+        events.AskPassword(Item(nullptr, 0), 0, ar, &sr);
+        Check(ar == 0 && c->attempts == 1 && c->plans[Item(nullptr, 0)].offeredCount == 1,
+              "first candidate offer increments attempts once");
+        events.CompleteFile(nullptr, 0);
+        c->ResetOffers();
+        start(0);
+        events.AskPassword(Item(nullptr, 0), 0, ar, &sr);
+        Check(ar == 0 && c->attempts == 1 && c->plans[Item(nullptr, 0)].offeredCount == 1,
+              "reusing confirmed password does not inflate attempts or offeredCount");
+    }
+
+    // Regression 13: Execute() clears stale dataErrorItems from a previous extraction on the same archive
+    ResetSessionStateForTests();
+    SetEnvironmentVariableW(L"BZAP_NO_UI", nullptr);
+    SetEnvironmentVariableW(L"BZAP_TEST_PROMPT_UI", nullptr);
+    SetEnvironmentVariableW(L"BZAP_TEST_MANUAL_PASSWORDS", L"#SKIP");
+    c->Reset(L"stale-data-error-reset.zip", false);
+    c->store = ReadTestStore();
+    c->BuildCandidates();
+    configure(false);
+    {
+        result = execute(
+            [&] {
+                start(0);
+                int errStop = 0;
+                events.OnError(ark::CrcError, Item(nullptr, 0), 0, errStop);
+                events.CompleteFile(nullptr, ark::CrcError);
+                return FALSE;
+            },
+            verified);
+        Check(!result && c->hadDataError && !c->dataErrorItems.empty(),
+              "first extraction records per-item data error");
+
+        lastPromptRequest = {};
+        result = execute(
+            [&] {
+                start(0);
+                StringSink s;
+                int a = -1;
+                events.AskPassword(Item(nullptr, 0), 0, a, &s);
+                events.AskPassword(Item(nullptr, 0), 1, a, &s);
+                events.AskPassword(Item(nullptr, 0), 1, a, &s); // prompts and skips
+                return FALSE;
+            },
+            verified);
+        Check(!result && !lastPromptRequest.crcAmbiguous && !c->hadDataError && c->dataErrorItems.empty(),
+              "second Execute clears stale dataErrorItems so next prompt is not falsely flagged");
     }
 
     ResetSessionStateForTests();
